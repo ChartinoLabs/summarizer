@@ -178,3 +178,15 @@ def test_verify_reports_message_stored_under_another_date(
     assert diff.missing_ids == []
     assert diff.misdated_ids == ["late"]
     assert diff.clean is False
+
+
+def test_dates_refetch_marks_final_dates_unfinished(store: ActivityStore) -> None:
+    """Dates a re-dating will touch are planned even though their fetch is final."""
+    _log(store, "2026-09-01", "2026-09-02T12:00:00+00:00")
+    _log(store, "2026-09-02", "2026-09-03T12:00:00+00:00")
+
+    dates = dates_to_update(
+        store, NY, None, "2026-09-02", "2026-09-10", refetch={"2026-09-02"}
+    )
+
+    assert dates == ["2026-09-02"]

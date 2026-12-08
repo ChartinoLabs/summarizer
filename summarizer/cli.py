@@ -797,15 +797,21 @@ def webex_update(
             pin_override=bool(day_timezone) and not dry_run,
         )
         typer.echo(f"Day zone: {zone.key}")
+        touched: set[str] = set()
         if rebucket:
-            moved = store.rebucket_messages(zone, dry_run=dry_run)
+            if dry_run:
+                moves = store.plan_rebucket(zone)
+                touched = {d for _, old, new in moves for d in (old, new)}
+                moved = {"moved": len(moves), "dates_touched": len(touched)}
+            else:
+                moved = store.rebucket_messages(zone)
             verb = "would move" if dry_run else "moved"
             typer.echo(
                 f"Re-dating: {verb} {moved['moved']} messages "
                 f"({moved['dates_touched']} dates touched)"
             )
         today = datetime.now(zone).date().isoformat()
-        dates = dates_to_update(store, zone, since, until, today)
+        dates = dates_to_update(store, zone, since, until, today, refetch=touched)
         typer.echo(f"{len(dates)} dates to fetch")
 
         def fetch_day(date: str) -> None:

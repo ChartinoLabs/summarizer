@@ -478,6 +478,19 @@ class ActivityStore:
                 )
                 cur.execute("DELETE FROM conversations WHERE id = ?", (convo_id,))
 
+    def plan_rebucket(self, zone: ZoneInfo) -> list[tuple[str, str, str]]:
+        """List ``(message id, stored date, date in zone)`` for each message to move."""
+        moves: list[tuple[str, str, str]] = []
+        for row in self._conn.execute("SELECT id, date, timestamp FROM messages"):
+            try:
+                new_date = zone_date(row["timestamp"], zone)
+            except ValueError:
+                logger.warning("Message %s has an unreadable timestamp", row["id"])
+                continue
+            if new_date != row["date"]:
+                moves.append((row["id"], row["date"], new_date))
+        return moves
+
     def rebucket_messages(
         self, zone: ZoneInfo, dry_run: bool = False
     ) -> dict[str, int]:
@@ -491,15 +504,7 @@ class ActivityStore:
 
         Returns ``{"moved": n, "dates_touched": m}``; ``dry_run`` writes nothing.
         """
-        moves: list[tuple[str, str, str]] = []
-        for row in self._conn.execute("SELECT id, date, timestamp FROM messages"):
-            try:
-                new_date = zone_date(row["timestamp"], zone)
-            except ValueError:
-                logger.warning("Message %s has an unreadable timestamp", row["id"])
-                continue
-            if new_date != row["date"]:
-                moves.append((row["id"], row["date"], new_date))
+        moves = self.plan_rebucket(zone)
         touched = {d for _, old, new in moves for d in (old, new)}
         result = {"moved": len(moves), "dates_touched": len(touched)}
         if dry_run or not moves:

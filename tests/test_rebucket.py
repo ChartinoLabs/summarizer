@@ -116,3 +116,11 @@ def test_correctly_dated_messages_are_left_alone(store: ActivityStore) -> None:
     assert result == {"moved": 0, "dates_touched": 0}
     assert _dates(store) == {"noon": SEP8}
     assert store._conn.execute("SELECT COUNT(*) FROM fetch_log").fetchone()[0] == 1
+
+
+def test_plan_lists_each_move_without_writing(store: ActivityStore) -> None:
+    """plan_rebucket returns (id, old date, new date) and writes nothing."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+
+    assert store.plan_rebucket(NY) == [("late", SEP9, SEP8)]
+    assert _dates(store) == {"late": SEP9}

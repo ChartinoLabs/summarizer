@@ -8,7 +8,7 @@ the database holds every message the API returns for those days.
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date as date_cls, timedelta
@@ -78,12 +78,14 @@ def dates_to_update(
     since: str | None,
     until: str | None,
     today: str,
+    refetch: Collection[str] = (),
 ) -> list[str]:
     """Return the dates an update must fetch, oldest first.
 
     The range runs from ``since`` (default: the earliest date with a Webex fetch,
     or today when there is none) to ``until`` (default: ``today``). A date is kept
-    unless its fetch is final under the settle rule.
+    unless its fetch is final under the settle rule. Dates in ``refetch`` are kept
+    even when final (a re-dating is about to clear their fetch record).
     """
     first = since or _earliest_fetch(store) or today
     last = until or today
@@ -92,7 +94,7 @@ def dates_to_update(
     day = start
     while day <= end:
         iso = day.isoformat()
-        if not store.webex_fetch_is_final(iso, zone):
+        if iso in refetch or not store.webex_fetch_is_final(iso, zone):
             dates.append(iso)
         day += timedelta(days=1)
     return dates
