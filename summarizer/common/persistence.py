@@ -17,7 +17,9 @@ import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
+from summarizer.common.dayzone import SETTLE_HOURS, fetch_is_final
 from summarizer.common.models import (
     Change,
     ChangeType,
@@ -110,6 +112,9 @@ CREATE TABLE IF NOT EXISTS conversation_messages (
     PRIMARY KEY (conversation_id, message_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_conv_messages_message
+    ON conversation_messages(message_id);
+
 CREATE TABLE IF NOT EXISTS meetings (
     id                   TEXT PRIMARY KEY,
     date                 TEXT NOT NULL,
@@ -160,6 +165,17 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE INDEX IF NOT EXISTS idx_changes_date ON changes(date);
 CREATE INDEX IF NOT EXISTS idx_changes_repo ON changes(repo_full_name);
 """
+
+
+def merge_messages(stored: list[Message], fetched: list[Message]) -> list[Message]:
+    """Return the union of stored and fetched messages, oldest first.
+
+    A message present in both takes the fetched copy, so edits win. A message only
+    in ``stored`` is kept: the API may no longer return it, but the database must.
+    """
+    by_id: dict[str, Message] = {m.id: m for m in stored}
+    by_id.update({m.id: m for m in fetched})
+    return sorted(by_id.values(), key=lambda m: m.timestamp)
 
 
 class ActivityStore:
@@ -231,6 +247,29 @@ class ActivityStore:
         ).fetchone()
         return row is not None
 
+    def webex_fetch_is_final(
+        self, date: str, zone: ZoneInfo, settle_hours: int = SETTLE_HOURS
+    ) -> bool:
+        """Return True if the date's Webex fetch came after the day ended.
+
+        False when the date was never fetched, or was fetched before the day's end
+        plus ``settle_hours`` (so its chats may still be incomplete).
+        """
+        row = self._conn.execute(
+            "SELECT fetched_at FROM fetch_log WHERE date = ? AND platform = 'webex'",
+            (date,),
+        ).fetchone()
+        if row is None:
+            return False
+        return fetch_is_final(date, row["fetched_at"], zone, settle_hours)
+
+    def has_webex_meetings(self, date: str) -> bool:
+        """Check whether any Webex meeting is stored for a date."""
+        row = self._conn.execute(
+            "SELECT 1 FROM meetings WHERE date = ? LIMIT 1", (date,)
+        ).fetchone()
+        return row is not None
+
     def get_fetch_timestamp(self, date: str, platform: str) -> datetime | None:
         """Get the timestamp when data was fetched for a date+platform."""
         row = self._conn.execute(
@@ -270,26 +309,30 @@ class ActivityStore:
     ) -> None:
         """Store Webex conversations and their messages for a date.
 
-        Replaces any existing data for this date.
+        The day's conversations (and their participant and link rows) are rebuilt
+        from ``conversations``. Message rows are only ever inserted or updated by
+        id, never deleted, so storing a smaller result cannot lose a message. A
+        message that was stored under another date is moved to ``date`` and
+        detached from that date's conversations; conversations left empty by the
+        move are deleted. Callers that want the whole day grouped pass the union
+        of stored and fetched messages (see ``merge_messages``).
         """
         now = datetime.now(UTC).isoformat()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN")
 
-            # Clear existing data for this date
-            self._clear_webex_data(cur, date)
+            self._clear_day_conversations(cur, date)
+            self._detach_moved_messages(cur, date, conversations)
 
             for convo in conversations:
                 # Prefix conversation ID with date to ensure global
                 # uniqueness across days (e.g. "dm-jane-1" → "2026-03-10/dm-jane-1")
                 db_convo_id = f"{date}/{convo.id}"
 
-                # Upsert participants
                 for user in convo.participants:
                     self._upsert_user(user)
 
-                # Insert conversation
                 cur.execute(
                     """INSERT INTO conversations
                        (id, date, space_id, space_type, start_time, end_time,
@@ -307,7 +350,6 @@ class ActivityStore:
                     ),
                 )
 
-                # Insert conversation participants
                 for user in convo.participants:
                     cur.execute(
                         """INSERT OR IGNORE INTO conversation_participants
@@ -315,18 +357,33 @@ class ActivityStore:
                         (db_convo_id, user.id),
                     )
 
-                # Insert messages
                 for pos, msg in enumerate(convo.messages):
                     self._upsert_user(msg.sender)
                     for recip in msg.recipients:
                         self._upsert_user(recip)
+                    if msg.thread:
+                        self._upsert_user(msg.thread.original_poster)
 
                     cur.execute(
-                        """INSERT OR IGNORE INTO messages
+                        """INSERT INTO messages
                            (id, date, space_id, space_type, space_name, sender_id,
                             timestamp, content, thread_id, thread_original_post_id,
                             thread_original_poster_id, conversation_id)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(id) DO UPDATE SET
+                               date = excluded.date,
+                               space_id = excluded.space_id,
+                               space_type = excluded.space_type,
+                               space_name = excluded.space_name,
+                               sender_id = excluded.sender_id,
+                               timestamp = excluded.timestamp,
+                               content = excluded.content,
+                               thread_id = excluded.thread_id,
+                               thread_original_post_id =
+                                   excluded.thread_original_post_id,
+                               thread_original_poster_id =
+                                   excluded.thread_original_poster_id,
+                               conversation_id = excluded.conversation_id""",
                         (
                             msg.id,
                             date,
@@ -343,7 +400,6 @@ class ActivityStore:
                         ),
                     )
 
-                    # Insert recipients
                     for recip in msg.recipients:
                         cur.execute(
                             """INSERT OR IGNORE INTO message_recipients
@@ -351,7 +407,6 @@ class ActivityStore:
                             (msg.id, recip.id),
                         )
 
-                    # Link message to conversation
                     cur.execute(
                         """INSERT OR IGNORE INTO conversation_messages
                            (conversation_id, message_id, position)
@@ -359,7 +414,6 @@ class ActivityStore:
                         (db_convo_id, msg.id, pos),
                     )
 
-            # Update fetch log
             cur.execute(
                 """INSERT OR REPLACE INTO fetch_log (date, platform, fetched_at)
                    VALUES (?, 'webex', ?)""",
@@ -373,6 +427,83 @@ class ActivityStore:
         except Exception:
             self._conn.rollback()
             raise
+
+    def _clear_day_conversations(self, cur: sqlite3.Cursor, date: str) -> None:
+        """Delete a day's derived conversation rows, keeping every message row."""
+        cur.execute(
+            """DELETE FROM conversation_messages
+               WHERE conversation_id IN
+                     (SELECT id FROM conversations WHERE date = ?)""",
+            (date,),
+        )
+        cur.execute(
+            """DELETE FROM conversation_participants
+               WHERE conversation_id IN
+                     (SELECT id FROM conversations WHERE date = ?)""",
+            (date,),
+        )
+        cur.execute("DELETE FROM conversations WHERE date = ?", (date,))
+
+    def _detach_moved_messages(
+        self, cur: sqlite3.Cursor, date: str, conversations: list[Conversation]
+    ) -> None:
+        """Unlink messages that move into ``date`` from other dates' conversations."""
+        ids = [m.id for c in conversations for m in c.messages]
+        touched_conversations: set[str] = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = cur.execute(
+                f"""SELECT cm.conversation_id FROM conversation_messages cm
+                    JOIN messages m ON m.id = cm.message_id
+                    WHERE m.id IN ({marks}) AND m.date <> ?""",  # noqa: S608
+                (*chunk, date),
+            ).fetchall()
+            touched_conversations.update(r[0] for r in rows)
+            cur.execute(
+                f"""DELETE FROM conversation_messages WHERE message_id IN ({marks})
+                    AND conversation_id IN
+                        (SELECT id FROM conversations WHERE date <> ?)""",  # noqa: S608
+                (*chunk, date),
+            )
+        for convo_id in touched_conversations:
+            left = cur.execute(
+                "SELECT 1 FROM conversation_messages WHERE conversation_id = ? LIMIT 1",
+                (convo_id,),
+            ).fetchone()
+            if left is None:
+                cur.execute(
+                    "DELETE FROM conversation_participants WHERE conversation_id = ?",
+                    (convo_id,),
+                )
+                cur.execute("DELETE FROM conversations WHERE id = ?", (convo_id,))
+
+    def load_webex_messages(self, date: str) -> list[Message]:
+        """Load every stored message of a date, oldest first.
+
+        Unlike ``load_webex_conversations`` this does not depend on the day's
+        conversation rows, so it also returns messages no conversation shows.
+        """
+        rows = self._conn.execute(
+            """SELECT id, space_id, space_type, space_name, sender_id, timestamp,
+                      content, thread_id, thread_original_post_id,
+                      thread_original_poster_id
+               FROM messages WHERE date = ? ORDER BY timestamp""",
+            (date,),
+        ).fetchall()
+        return [self._row_to_message(r, None) for r in rows]
+
+    def unlinked_message_ids(self, date: str) -> set[str]:
+        """Return ids of a date's messages that no conversation of that date shows."""
+        rows = self._conn.execute(
+            """SELECT m.id FROM messages m
+               WHERE m.date = ? AND NOT EXISTS (
+                   SELECT 1 FROM conversation_messages cm
+                   JOIN conversations c ON c.id = cm.conversation_id
+                   WHERE cm.message_id = m.id AND c.date = ?)""",
+            (date, date),
+        ).fetchall()
+        return {r["id"] for r in rows}
 
     # ------------------------------------------------------------------
     # Store: Webex meetings
@@ -623,49 +754,40 @@ class ActivityStore:
             (db_convo_id,),
         ).fetchall()
 
-        messages: list[Message] = []
-        for r in rows:
-            sender = self._load_user(r["sender_id"])
+        return [self._row_to_message(r, model_convo_id) for r in rows]
 
-            # Load recipients
-            recip_rows = self._conn.execute(
-                """SELECT u.id, u.display_name
-                   FROM message_recipients mr
-                   JOIN users u ON mr.user_id = u.id
-                   WHERE mr.message_id = ?""",
-                (r["id"],),
-            ).fetchall()
-            recipients = [
-                User(id=rr["id"], display_name=rr["display_name"]) for rr in recip_rows
-            ]
-
-            # Reconstruct thread if present
-            thread = None
-            if r["thread_id"]:
-                thread = Thread(
-                    id=r["thread_id"],
-                    original_post_id=r["thread_original_post_id"] or "",
-                    original_poster=self._load_user(
-                        r["thread_original_poster_id"] or ""
-                    ),
-                )
-
-            messages.append(
-                Message(
-                    id=r["id"],
-                    space_id=r["space_id"],
-                    space_type=SpaceType(r["space_type"]),
-                    space_name=r["space_name"],
-                    sender=sender,
-                    recipients=recipients,
-                    timestamp=datetime.fromisoformat(r["timestamp"]),
-                    content=r["content"],
-                    thread=thread,
-                    conversation_id=model_convo_id,
-                )
+    def _row_to_message(self, r: sqlite3.Row, model_convo_id: str | None) -> Message:
+        """Build a Message from a ``messages`` row, resolving users and thread."""
+        sender = self._load_user(r["sender_id"])
+        recip_rows = self._conn.execute(
+            """SELECT u.id, u.display_name
+               FROM message_recipients mr
+               JOIN users u ON mr.user_id = u.id
+               WHERE mr.message_id = ?""",
+            (r["id"],),
+        ).fetchall()
+        recipients = [
+            User(id=rr["id"], display_name=rr["display_name"]) for rr in recip_rows
+        ]
+        thread = None
+        if r["thread_id"]:
+            thread = Thread(
+                id=r["thread_id"],
+                original_post_id=r["thread_original_post_id"] or "",
+                original_poster=self._load_user(r["thread_original_poster_id"] or ""),
             )
-
-        return messages
+        return Message(
+            id=r["id"],
+            space_id=r["space_id"],
+            space_type=SpaceType(r["space_type"]),
+            space_name=r["space_name"],
+            sender=sender,
+            recipients=recipients,
+            timestamp=datetime.fromisoformat(r["timestamp"]),
+            content=r["content"],
+            thread=thread,
+            conversation_id=model_convo_id,
+        )
 
     # ------------------------------------------------------------------
     # Load: Webex meetings

@@ -16,7 +16,7 @@ from summarizer.common.console_ui import (
 from summarizer.common.dayzone import detect_system_zone, resolve_day_zone
 from summarizer.common.grouping import group_all_conversations
 from summarizer.common.models import Conversation, Meeting, Message
-from summarizer.common.persistence import ActivityStore
+from summarizer.common.persistence import ActivityStore, merge_messages
 from summarizer.common.runner import BaseRunner
 from summarizer.webex.client import WebexClient
 from summarizer.webex.config import WebexConfig
@@ -227,7 +227,9 @@ class WebexRunner(BaseRunner):
         conversations: list[Conversation]
         meetings: list[Meeting] = []
 
-        if not force_refresh and store.has_webex_data(date_str):
+        # A date is served from the database only once its fetch is final, that is
+        # taken after the day ended. A mid-day fetch is otherwise frozen forever.
+        if not force_refresh and store.webex_fetch_is_final(date_str, local_tz):
             # CACHE HIT
             print_cache_indicator("Webex", store.get_fetch_timestamp(date_str, "webex"))
             conversations = store.load_webex_conversations(date_str)
@@ -244,6 +246,10 @@ class WebexRunner(BaseRunner):
             message_data = self.get_activity(
                 self.config.target_date, local_tz, self.config.all_messages
             )
+            # Merge, never replace: messages the API no longer returns (aged out,
+            # deleted) stay in the database, and the whole day is grouped again.
+            stored_messages = store.load_webex_messages(date_str)
+            message_data = merge_messages(stored_messages, message_data)
 
             context_window = timedelta(minutes=self.config.context_window_minutes)
             user_id = self.get_user_id()
@@ -252,11 +258,16 @@ class WebexRunner(BaseRunner):
             )
 
             if include_meetings and self.config.target_date:
-                meetings = self._fetch_meetings(local_tz)
+                if store.has_webex_meetings(date_str):
+                    # Webex ages meetings and transcripts out of its API, so stored
+                    # ones are never fetched again (or replaced).
+                    meetings = store.load_webex_meetings(date_str)
+                else:
+                    meetings = self._fetch_meetings(local_tz)
 
             # Persist to cache
             store.store_webex_conversations(date_str, conversations)
-            if meetings:
+            if meetings and not store.has_webex_meetings(date_str):
                 store.store_webex_meetings(date_str, meetings)
 
         # Display results (same whether from cache or API)
