@@ -197,10 +197,27 @@ class WebexClient:
                     ) from e
         return sdk_person_to_user(self._me)
 
-    def get_rooms_active_since_date(self, date: datetime) -> list[Room]:
-        """Get all rooms that have had activity since the given date."""
+    def get_rooms_active_since_date(
+        self, date: datetime, day_start: datetime | None = None
+    ) -> list[Room]:
+        """Get every room with activity at or after the start of the target day.
+
+        The whole room list is scanned: stopping at the first old room assumes the
+        listing is strictly ordered, and one out-of-order room would hide every active
+        room after it. ``lastActivity`` is compared as an instant against the start of
+        the day in the day zone, so a UTC date never decides which room is "active".
+
+        Args:
+            date: The target date (only its calendar day is used).
+            day_start: Aware start of the target day. Defaults to UTC midnight.
+
+        Returns:
+            Rooms whose last activity is at or after ``day_start``, each once.
+        """
+        if day_start is None:
+            day_start = datetime(date.year, date.month, date.day, tzinfo=UTC)
         active_rooms: list[Room] = []
-        seen_room_ids: set[str] = set()  # Track seen room IDs
+        seen_room_ids: set[str] = set()
         rooms = self._client.rooms.list(
             max=self.config.room_chunk_size, sortBy="lastactivity"
         )
@@ -213,47 +230,18 @@ class WebexClient:
         ) as progress:
             task = progress.add_task("Scanning rooms for activity...", total=None)
             for room in rooms:
-                logger.debug("Processing room: id=%s, title=%s", room.id, room.title)
+                progress.update(task, advance=1)
                 if room.id in seen_room_ids:
-                    logger.debug(
-                        "Room %s (ID %s) already processed, skipping...",
-                        room.title,
-                        room.id,
-                    )
-                    progress.update(task, advance=1)
                     continue
                 seen_room_ids.add(room.id)
-                if room.lastActivity is None:
-                    progress.update(task, advance=1)
-                    logger.debug(
-                        "Room %s (ID %s) has no last activity date, skipping...",
-                        room.title,
-                        room.id,
-                    )
+                last_activity = room.lastActivity
+                if last_activity is None:
+                    logger.debug("Room %s has no last activity, skipping", room.id)
                     continue
-                if room.lastActivity.date() >= date.date():
-                    logger.debug(
-                        "Room %s (ID %s) has last activity at %s, which is on or "
-                        "after date %s, adding to list...",
-                        room.title,
-                        room.id,
-                        room.lastActivity,
-                        date,
-                    )
+                if last_activity.tzinfo is None:
+                    last_activity = last_activity.replace(tzinfo=UTC)
+                if last_activity >= day_start:
                     active_rooms.append(room)
-                else:
-                    # Still count the room as processed
-                    progress.update(task, advance=1)
-                    logger.debug(
-                        "Room %s (ID %s) has last activity at %s, which is before "
-                        "date %s, skipping...",
-                        room.title,
-                        room.id,
-                        room.lastActivity,
-                        date,
-                    )
-                    break
-                progress.update(task, advance=1)
         logger.info("Total active rooms found: %d", len(active_rooms))
         return active_rooms
 
@@ -276,7 +264,9 @@ class WebexClient:
         before_iso = (
             (day_start + timedelta(days=1))
             .astimezone(UTC)
-            .strftime("%Y-%m-%dT%H:%M:%S.000Z")  # Webex requires milliseconds in before=
+            .strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z"
+            )  # Webex requires milliseconds in before=
         )
 
         with Progress(
@@ -468,7 +458,8 @@ class WebexClient:
         all_messages_flag: bool = False,
     ) -> list[Message]:
         """Get all activity for the specified date as a list of Message objects."""
-        active_rooms = self.get_rooms_active_since_date(date)
+        day_start = datetime(date.year, date.month, date.day, tzinfo=local_tz)
+        active_rooms = self.get_rooms_active_since_date(date, day_start)
         logger.info(
             "A total of %d active rooms were found on date %s", len(active_rooms), date
         )
@@ -640,7 +631,9 @@ class WebexClient:
 
         logger.info(
             "Found %d meetings for %s (%d returned by API were outside window)",
-            len(meetings), date.date(), skipped_out_of_window,
+            len(meetings),
+            date.date(),
+            skipped_out_of_window,
         )
         return meetings
 
