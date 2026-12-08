@@ -958,7 +958,8 @@ def webex_verify(
                 typer.echo(
                     f"{iso}  api={diff.api_count} db={diff.db_count} "
                     f"missing={len(diff.missing_ids)} "
-                    f"misdated={len(diff.misdated_ids)}  {status}"
+                    f"misdated={len(diff.misdated_ids)} "
+                    f"unlinked={len(diff.unlinked_ids)}  {status}"
                 )
                 differing += 0 if diff.clean else 1
                 day += timedelta(days=1)

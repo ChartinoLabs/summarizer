@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 # Default paths under ~/.config/summarizer/
 _CONFIG_DIR = Path.home() / ".config" / "summarizer"
+DELETED_USER_NAME = "[Deleted User]"
 DB_PATH = _CONFIG_DIR / "activity.db"
 EXPORTS_DIR = _CONFIG_DIR / "exports"
 
@@ -285,9 +286,15 @@ class ActivityStore:
     # ------------------------------------------------------------------
 
     def _upsert_user(self, user: User) -> None:
-        """Insert or update a user record."""
+        """Insert or update a user record.
+
+        The "[Deleted User]" placeholder only fills a gap: it never replaces a
+        name stored earlier, since one failed lookup would otherwise rename a
+        person on every stored day.
+        """
+        verb = "OR IGNORE" if user.display_name == DELETED_USER_NAME else "OR REPLACE"
         self._conn.execute(
-            "INSERT OR REPLACE INTO users (id, display_name) VALUES (?, ?)",
+            f"INSERT {verb} INTO users (id, display_name) VALUES (?, ?)",  # noqa: S608
             (user.id, user.display_name),
         )
 
@@ -593,21 +600,100 @@ class ActivityStore:
     # ------------------------------------------------------------------
 
     def add_missing_webex_meetings(self, date: str, meetings: list[Meeting]) -> int:
-        """Store only the meetings not yet stored for a date; return how many.
+        """Store the meetings not stored yet for a date; return how many.
 
-        Webex ages transcripts and summaries out of its API, so a meeting that
-        is already stored is left exactly as it is.
+        Webex ages transcripts and summaries out of its API, so a stored meeting is
+        never replaced. It only gains what it was missing (a summary or transcript
+        that was not ready the first time). A meeting already stored under another
+        date, for example after messages were re-dated, is recognised by its id and
+        start time and not added a second time.
         """
-        stored = {
-            r["id"]
-            for r in self._conn.execute(
-                "SELECT id FROM meetings WHERE date = ?", (date,)
-            ).fetchall()
-        }
-        fresh = [m for m in meetings if f"{date}/{m.id}" not in stored]
+        fresh: list[Meeting] = []
+        for meeting in self._meetings_starting_on(date, meetings):
+            stored_id = self._find_stored_meeting(meeting)
+            if stored_id is None:
+                fresh.append(meeting)
+            else:
+                self._fill_meeting_gaps(stored_id, meeting)
         if fresh:
             self.store_webex_meetings(date, fresh, replace=False)
         return len(fresh)
+
+    def _find_stored_meeting(self, meeting: Meeting) -> str | None:
+        """Return the stored id of the same meeting occurrence, under any date."""
+        rows = self._conn.execute(
+            # Stored ids are "YYYY-MM-DD/<meeting id>", so the id starts at 12.
+            "SELECT id, start_time FROM meetings WHERE substr(id, 12) = ?",
+            (meeting.id,),
+        ).fetchall()
+        for row in rows:
+            stored = datetime.fromisoformat(row["start_time"])
+            if stored.tzinfo is None:
+                stored = stored.replace(tzinfo=UTC)
+            if stored == meeting.start_time:
+                return row["id"]
+        return None
+
+    def _fill_meeting_gaps(self, db_id: str, meeting: Meeting) -> None:
+        """Fill fields a stored meeting lacks; never change one that has a value."""
+        row = self._conn.execute(
+            "SELECT summary_overview, transcript_id, transcript_vtt FROM meetings "
+            "WHERE id = ?",
+            (db_id,),
+        ).fetchone()
+        has_snippets = self._conn.execute(
+            "SELECT 1 FROM transcript_snippets WHERE meeting_id = ? LIMIT 1", (db_id,)
+        ).fetchone()
+        cur = self._conn.cursor()
+        try:
+            cur.execute("BEGIN")
+            if not row["summary_overview"] and meeting.summary:
+                if meeting.summary.overview:
+                    cur.execute(
+                        """UPDATE meetings SET summary_overview = ?,
+                           summary_notes = ?, summary_action_items = ?,
+                           summary_raw_json = ? WHERE id = ?""",
+                        (
+                            meeting.summary.overview,
+                            json.dumps(meeting.summary.notes),
+                            json.dumps(meeting.summary.action_items),
+                            json.dumps(meeting.summary.raw_json)
+                            if meeting.summary.raw_json
+                            else None,
+                            db_id,
+                        ),
+                    )
+            if row["transcript_id"] is None and meeting.transcript_id:
+                cur.execute(
+                    "UPDATE meetings SET transcript_id = ? WHERE id = ?",
+                    (meeting.transcript_id, db_id),
+                )
+            if row["transcript_vtt"] is None and meeting.transcript_vtt:
+                cur.execute(
+                    "UPDATE meetings SET transcript_vtt = ? WHERE id = ?",
+                    (meeting.transcript_vtt, db_id),
+                )
+            if not has_snippets:
+                for pos, snippet in enumerate(meeting.transcript_snippets):
+                    self._upsert_user(snippet.speaker)
+                    cur.execute(
+                        """INSERT INTO transcript_snippets
+                           (meeting_id, speaker_id, text, start_time, position)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (
+                            db_id,
+                            snippet.speaker.id,
+                            snippet.text,
+                            snippet.start_time.isoformat()
+                            if snippet.start_time
+                            else None,
+                            pos,
+                        ),
+                    )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     @staticmethod
     def _meetings_starting_on(date: str, meetings: list[Meeting]) -> list[Meeting]:

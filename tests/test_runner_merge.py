@@ -120,7 +120,7 @@ def test_runner_adds_new_messages_to_the_stored_day(store: ActivityStore) -> Non
 def test_runner_uses_the_given_database_path(
     store: ActivityStore, tmp_path: Path
 ) -> None:
-    """The update command with --db-path must write to that database, not the default one."""
+    """A given database path is used, not the default database."""
     factory = MagicMock(return_value=store)
     target = tmp_path / "other.db"
 

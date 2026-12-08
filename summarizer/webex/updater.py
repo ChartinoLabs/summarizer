@@ -16,6 +16,8 @@ from datetime import date as date_cls, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+import requests
+
 if TYPE_CHECKING:
     from summarizer.common.models import Message
     from summarizer.common.persistence import ActivityStore
@@ -55,10 +57,21 @@ RETRY_DELAY_SECONDS = 5.0
 
 def is_transient(exc: Exception) -> bool:
     """True for a Webex server error (5xx) or a dropped connection."""
+    if isinstance(
+        exc,
+        ConnectionError
+        | TimeoutError
+        | requests.exceptions.ConnectionError
+        | requests.exceptions.Timeout
+        | requests.exceptions.ChunkedEncodingError,
+    ):
+        return True
     status = getattr(exc, "status_code", None)
     if status is not None:
         return status in _TRANSIENT_STATUS
-    return isinstance(exc, ConnectionError | TimeoutError)
+    # Some callers wrap the API error (for example in a ValueError).
+    cause = exc.__cause__
+    return isinstance(cause, Exception) and is_transient(cause)
 
 
 def with_retries[T](
@@ -93,11 +106,12 @@ class DayDiff:
     db_count: int
     missing_ids: list[str] = field(default_factory=list)
     misdated_ids: list[str] = field(default_factory=list)
+    unlinked_ids: list[str] = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
-        """True when every API message is stored under this date."""
-        return not self.missing_ids and not self.misdated_ids
+        """True when every API message is stored, dated right and in a conversation."""
+        return not (self.missing_ids or self.misdated_ids or self.unlinked_ids)
 
 
 def dates_to_update(
@@ -189,6 +203,7 @@ def verify_day(
             chunk,
         ).fetchall()
         stored.update({r["id"]: r["date"] for r in rows})
+    unlinked = store.unlinked_message_ids(date)
     db_count = store._conn.execute(
         "SELECT COUNT(*) FROM messages WHERE date = ?", (date,)
     ).fetchone()[0]
@@ -198,4 +213,5 @@ def verify_day(
         db_count=db_count,
         missing_ids=[i for i in api_ids if i not in stored],
         misdated_ids=[i for i in api_ids if i in stored and stored[i] != date],
+        unlinked_ids=sorted(unlinked & set(api_ids)),
     )
