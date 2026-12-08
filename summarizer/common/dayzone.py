@@ -128,7 +128,7 @@ def day_bounds(date: str, zone: ZoneInfo) -> tuple[datetime, datetime]:
 def fetch_is_final(
     date: str, fetched_at: str, zone: ZoneInfo, settle_hours: int = SETTLE_HOURS
 ) -> bool:
-    """Return True if ``fetched_at`` is at or after the day's end plus the settle time."""
+    """Return True if ``fetched_at`` is at or after day end plus the settle time."""
     fetched = datetime.fromisoformat(fetched_at)
     if fetched.tzinfo is None:
         fetched = fetched.replace(tzinfo=UTC)
