@@ -207,7 +207,7 @@ uv run summarizer webex update --day-timezone America/New_York
 uv run summarizer webex verify --since 2026-12-01
 ```
 
-`update` covers every date from the first synced one (or `--since`) to today whose fetch is missing or not final, oldest first. A failed date is reported and the others continue; transient 5xx errors are retried three times. `verify` writes nothing and exits with code 1 when a day has messages the database lacks (`missing`) or holds under another date (`misdated`).
+`update` covers every date from the first date with a fetch record or stored messages (or `--since`) to today whose fetch is missing or not final, oldest first. A failed date is reported and the others continue; transient 5xx errors and dropped connections are retried three times. `--include-final` also fetches days that are already final (to repair them). If no zone is remembered yet and messages would move, `update` exits with code 2 until you pass `--day-timezone`; `--dry-run` and `verify` never remember a zone. `verify` writes nothing and exits with code 1 when a day has messages the database lacks (`missing`) or holds under another date (`misdated`).
 
 Webex ages old data out of its API, so a message the API no longer returns and the database never stored cannot be recovered.
 
