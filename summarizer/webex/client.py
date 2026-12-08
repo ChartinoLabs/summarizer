@@ -1,6 +1,7 @@
 """Webex API interaction functions."""
 
 import logging
+import re
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from summarizer.common.models import (
     MeetingSummary,
     Message,
     SpaceType,
+    Thread,
     TranscriptSnippet,
     User,
 )
@@ -959,6 +961,69 @@ def parse_message_time(sdk_message: SDKMessage, local_tz: tzinfo) -> datetime:
     return message_time
 
 
+_HTML_TAG = re.compile(r"<[^>]+>")
+_CARD_TYPE = "application/vnd.microsoft.card.adaptive"
+
+# Original poster of each thread, looked up once per parent message.
+_thread_poster_cache: dict[str, User] = {}
+
+
+def _card_text(attachment: object) -> str | None:
+    """Return the text blocks of an adaptive card attachment, if it is one."""
+    if not isinstance(attachment, dict) or attachment.get("contentType") != _CARD_TYPE:
+        return None
+    body = attachment.get("content")
+    blocks = body.get("body") if isinstance(body, dict) else None
+    texts = [
+        b["text"]
+        for b in (blocks if isinstance(blocks, list) else [])
+        if isinstance(b, dict) and b.get("type") == "TextBlock" and b.get("text")
+    ]
+    return f"[card: {' | '.join(texts)}]" if texts else None
+
+
+def message_content(sdk_message: SDKMessage) -> str:
+    """Return everything readable in a message, never raising.
+
+    ``text`` when present, else ``markdown``, else the text of ``html``; then
+    one ``[file attached]`` per file and one ``[card: ...]`` per adaptive card,
+    so a message that is only a file or a card is not stored as empty.
+    """
+    parts: list[str] = []
+    text = getattr(sdk_message, "text", None)
+    markdown = getattr(sdk_message, "markdown", None)
+    html = getattr(sdk_message, "html", None)
+    if text:
+        parts.append(text)
+    elif markdown:
+        parts.append(markdown)
+    elif html:
+        parts.append(_HTML_TAG.sub("", html).strip())
+    parts.extend("[file attached]" for _ in getattr(sdk_message, "files", None) or [])
+    for attachment in getattr(sdk_message, "attachments", None) or []:
+        card = _card_text(attachment)
+        if card:
+            parts.append(card)
+    return "\n".join(p for p in parts if p)
+
+
+def _thread_for(sdk_message: SDKMessage, client: WebexAPI) -> Thread | None:
+    """Build the thread of a reply from its ``parentId``; None for top-level."""
+    parent_id = getattr(sdk_message, "parentId", None)
+    if not parent_id:
+        return None
+    poster = _thread_poster_cache.get(parent_id)
+    if poster is None:
+        try:
+            parent = client.messages.get(parent_id)
+            poster = safe_get_person(client, parent.personId)
+            _thread_poster_cache[parent_id] = poster
+        except Exception as exc:
+            logger.warning("Could not look up thread parent %s: %s", parent_id, exc)
+            poster = User(id="unknown", display_name="Unknown")
+    return Thread(id=parent_id, original_post_id=parent_id, original_poster=poster)
+
+
 def create_message(
     sdk_message: SDKMessage, client: WebexAPI, room: Room, local_tz: tzinfo
 ) -> Message:
@@ -974,7 +1039,8 @@ def create_message(
         sender=sender,
         recipients=recipients,
         timestamp=message_time,
-        content=sdk_message.text or "",
+        content=message_content(sdk_message),
+        thread=_thread_for(sdk_message, client),
     )
 
 
