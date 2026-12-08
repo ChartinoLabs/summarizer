@@ -2,6 +2,7 @@
 
 import logging
 import os
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -781,6 +782,14 @@ def webex_update(
             "fetches are merged."
         ),
     ] = False,
+    window_days: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="Days swept together; each window reads every space once. "
+            "Smaller windows save progress more often.",
+        ),
+    ] = 60,
     meetings: Annotated[
         bool, typer.Option(help="Also add meetings not stored yet")
     ] = True,
@@ -818,7 +827,8 @@ def webex_update(
         detect_system_zone,
         resolve_day_zone,
     )
-    from summarizer.webex.updater import dates_to_update, quiet_console, run_update
+    from summarizer.webex.sweep import split_windows
+    from summarizer.webex.updater import dates_to_update
 
     store = ActivityStore(db_path=db_path)
     try:
@@ -860,38 +870,154 @@ def webex_update(
             include_final=include_final,
         )
         typer.echo(f"{len(dates)} dates to fetch")
-        if moves and not dry_run:
-            store.rebucket_messages(zone, since=since, until=until)
-
-        def fetch_day(date: str) -> None:
-            runner = _day_runner(
-                date,
+        windows = split_windows(dates, window_days)
+        if dry_run:
+            unlinked = store.dates_with_unlinked_messages()
+            if unlinked:
+                typer.echo(
+                    f"{len(unlinked)} dates hold messages with no conversation; "
+                    "they would be regrouped from the stored messages"
+                )
+            for window in windows:
+                typer.echo(
+                    f"  window {window.start} .. {window.end}: "
+                    f"{len(window.planned)} dates"
+                )
+            return
+        if not (dates or moves or store.dates_with_unlinked_messages()):
+            typer.echo("Nothing to do")
+            return
+        _run_update(
+            store=store,
+            zone=zone,
+            windows=windows,
+            moves=bool(moves),
+            since=since,
+            until=until,
+            meetings=meetings,
+            stop_on_error=stop_on_error,
+            runner=_day_runner(
+                dates[0] if dates else today,
                 user_email or "",
                 webex_token,
                 client_id,
                 client_secret,
                 meetings,
                 db_path,
-            )
-            typer.echo(f"  {date} ...", nl=False)
-            runner.run(include_meetings=meetings, force_refresh=True)
-            typer.echo(" done")
-
-        with quiet_console():
-            report = run_update(
-                dates, fetch_day, stop_on_error=stop_on_error, dry_run=dry_run
-            )
-        if dry_run:
-            for date in report.planned:
-                typer.echo(f"  {date}")
-            return
-        typer.echo(f"Fetched {len(report.done)} dates, {len(report.failed)} failed")
-        for date, error in report.failed.items():
-            typer.echo(f"  {date}: {error}", err=True)
-        if report.failed:
-            raise typer.Exit(1)
+            ),
+        )
     finally:
         store.close()
+
+
+def _run_update(
+    *,
+    store: ActivityStore,
+    zone: ZoneInfo,
+    windows: list,
+    moves: bool,
+    since: str | None,
+    until: str | None,
+    meetings: bool,
+    stop_on_error: bool,
+    runner: WebexRunner,
+) -> None:
+    """Connect, repair and re-date offline, then sweep each window and add meetings."""
+    from summarizer.webex.retry import with_retries
+    from summarizer.webex.updater import quiet_console
+
+    runner.connect()
+    user_id = runner.get_user_id()
+    window = timedelta(minutes=runner.config.context_window_minutes)
+
+    def group_fn(messages: list[Message]) -> list:
+        return runner._group_conversations(messages, window, user_id)
+
+    repaired = store.regroup_unlinked(group_fn)
+    if repaired:
+        typer.echo(f"Regrouped {len(repaired)} dates that held unlinked messages")
+    if moves:
+        result = store.rebucket_messages(
+            zone, since=since, until=until, group_fn=group_fn
+        )
+        typer.echo(
+            f"Moved {result['moved']} messages ({result['dates_touched']} dates)"
+        )
+
+    try:
+        with quiet_console():
+            marked, failed_windows = _sweep_all(
+                store, zone, windows, runner, group_fn, stop_on_error
+            )
+            if meetings and marked:
+                _add_meetings(store, runner, zone, marked, with_retries)
+    except KeyboardInterrupt:
+        typer.echo("\nInterrupted. Finished windows are saved; run update again.")
+        raise typer.Exit(130) from None
+    if failed_windows:
+        typer.echo(f"{failed_windows} windows had failed rooms", err=True)
+        raise typer.Exit(1)
+
+
+def _sweep_all(
+    store: ActivityStore,
+    zone: ZoneInfo,
+    windows: list,
+    runner: WebexRunner,
+    group_fn: Callable[[list[Message]], list],
+    stop_on_error: bool,
+) -> tuple[list[str], int]:
+    """Sweep each window; return the dates marked fetched and the failed windows."""
+    from summarizer.webex.sweep import sweep_window
+
+    marked: list[str] = []
+    failed_windows = 0
+    for number, win in enumerate(windows, 1):
+        typer.echo(
+            f"[{number}/{len(windows)}] {win.start} .. {win.end} "
+            f"({len(win.planned)} dates)...",
+            nl=False,
+        )
+        report = sweep_window(store, runner.client, zone, win, group_fn)
+        marked.extend(report.marked)
+        if not report.failed_rooms:
+            typer.echo(f" {report.messages} messages in {report.rooms_read} rooms")
+            continue
+        failed_windows += 1
+        typer.echo(
+            f" {report.messages} messages, {len(report.failed_rooms)} rooms FAILED; "
+            "dates left unfinished"
+        )
+        for room_id, error in list(report.failed_rooms.items())[:3]:
+            typer.echo(f"    {room_id}: {error}", err=True)
+        if stop_on_error:
+            break
+    return marked, failed_windows
+
+
+def _add_meetings(
+    store: ActivityStore,
+    runner: WebexRunner,
+    zone: ZoneInfo,
+    dates: list[str],
+    with_retries: object,
+) -> None:
+    """Add meetings not stored yet for each fetched date; a failure is only noted."""
+    failed: list[str] = []
+    for date in sorted(dates):
+        try:
+            found = with_retries(  # type: ignore[operator]
+                lambda d=date: runner.client.get_meetings_with_details(
+                    datetime.strptime(d, "%Y-%m-%d"), zone
+                )
+            )
+            store.add_missing_webex_meetings(date, found)
+        except Exception as exc:
+            failed.append(f"{date}: {exc}")
+    if failed:
+        typer.echo(f"Meetings could not be fetched for {len(failed)} dates", err=True)
+        for line in failed[:3]:
+            typer.echo(f"    {line}", err=True)
 
 
 @webex_app.command("verify")

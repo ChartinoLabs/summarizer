@@ -1,7 +1,8 @@
 """The update command plans from the database and writes nothing on a dry run."""
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 from typer.testing import CliRunner
 
@@ -175,49 +176,163 @@ def _late_message_db(path: Path) -> None:
     store.close()
 
 
-def test_real_run_fetches_the_dates_it_just_invalidated(tmp_path: Path) -> None:
-    """Re-dating clears fetch records; those dates must still be fetched."""
+def _group(messages: list) -> list:
+    """Group messages into one conversation, like the real grouper would."""
+    from summarizer.common.models import Conversation, SpaceType, User
+
+    if not messages:
+        return []
+    return [
+        Conversation(
+            id=f"c-{messages[0].id}",
+            space_id=messages[0].space_id,
+            space_type=SpaceType.GROUP,
+            participants=[User(id="bob", display_name="Bob")],
+            messages=messages,
+            start_time=messages[0].timestamp,
+            end_time=messages[-1].timestamp,
+            duration_seconds=0,
+        )
+    ]
+
+
+def _fake_runner(failed: dict[str, str] | None = None) -> MagicMock:
+    """A runner whose client returns no messages and, optionally, failed rooms."""
+    from summarizer.webex.client import SweepResult
+
+    runner = MagicMock()
+    runner.config.context_window_minutes = 15
+    runner.get_user_id.return_value = "me"
+    runner._group_conversations.side_effect = lambda msgs, window, uid: _group(msgs)
+    runner.client.rooms_active_since.return_value = [object()]
+    runner.client.sweep_messages.return_value = SweepResult([], failed or {}, 1)
+    runner.client.get_meetings_with_details.return_value = []
+    return runner
+
+
+UPDATE_ARGS = ["--day-timezone", "America/New_York", "--until", "2026-09-09"]
+
+
+def test_real_run_regroups_then_sweeps_and_marks_the_touched_dates(
+    tmp_path: Path,
+) -> None:
+    """Re-dating is consistent at once and the sweep then covers both days."""
     db = tmp_path / "r.db"
     _late_message_db(db)
-    fetched: list[str] = []
+    runner = _fake_runner()
 
-    def runner(config: object, db_path: object = None) -> object:
-        fetched.append(config.target_date.strftime("%Y-%m-%d"))  # type: ignore[attr-defined]
-        return type("R", (), {"run": lambda self, **kw: None})()
-
-    with patch("summarizer.cli.WebexRunner", side_effect=runner):
+    with patch("summarizer.cli.WebexRunner", return_value=runner):
         result = CliRunner().invoke(
-            app,
-            [
-                "webex", "update", "--db-path", str(db),
-                "--day-timezone", "America/New_York", "--until", "2026-09-09",
-            ],
-        )  # fmt: skip
+            app, ["webex", "update", "--db-path", str(db), *UPDATE_ARGS]
+        )
 
     assert result.exit_code == 0, result.output
-    assert sorted(fetched) == ["2026-09-08", "2026-09-09"]
+    store = ActivityStore(db_path=db)
+    assert store._conn.execute("SELECT date FROM messages").fetchone()["date"] == (
+        "2026-09-08"
+    )
+    assert store.dates_with_unlinked_messages() == []
+    rows = store._conn.execute(
+        "SELECT date, needs_refetch FROM fetch_log ORDER BY date"
+    ).fetchall()
+    assert [(r["date"], r["needs_refetch"]) for r in rows] == [
+        ("2026-09-08", 0),
+        ("2026-09-09", 0),
+    ]
+    runner.client.sweep_messages.assert_called_once()
 
 
-def test_dry_run_and_real_run_plan_the_same_dates(tmp_path: Path) -> None:
-    """The dry run lists exactly the dates the real run goes on to fetch."""
+def test_dry_run_and_real_run_plan_the_same_windows(tmp_path: Path) -> None:
+    """The dry run lists exactly the window the real run sweeps."""
     db = tmp_path / "p.db"
     _late_message_db(db)
-    args = [
-        "webex", "update", "--db-path", str(db),
-        "--day-timezone", "America/New_York", "--until", "2026-09-09",
-    ]  # fmt: skip
+    args = ["webex", "update", "--db-path", str(db), *UPDATE_ARGS]
     dry = CliRunner().invoke(app, [*args, "--dry-run"])
-    fetched: list[str] = []
+    runner = _fake_runner()
 
-    def runner(config: object, db_path: object = None) -> object:
-        fetched.append(config.target_date.strftime("%Y-%m-%d"))  # type: ignore[attr-defined]
-        return type("R", (), {"run": lambda self, **kw: None})()
-
-    with patch("summarizer.cli.WebexRunner", side_effect=runner):
+    with patch("summarizer.cli.WebexRunner", return_value=runner):
         CliRunner().invoke(app, args)
 
-    planned = [ln.strip() for ln in dry.output.splitlines() if ln.startswith("  20")]
-    assert sorted(planned) == sorted(fetched)
+    assert "window 2026-09-08 .. 2026-09-09: 2 dates" in dry.output
+    start, end = runner.client.sweep_messages.call_args.args[1:3]
+    assert (start.date().isoformat(), end.date().isoformat()) == (
+        "2026-09-08",
+        "2026-09-10",
+    )
+
+
+def test_unlinked_messages_are_regrouped_even_with_nothing_to_fetch(
+    tmp_path: Path,
+) -> None:
+    """A re-dating that was interrupted earlier is repaired by the next update."""
+    db = tmp_path / "u.db"
+    _late_message_db(db)
+    store = ActivityStore(db_path=db)
+    store.set_meta("day_timezone", "America/New_York")
+    # The old, interrupted behaviour: moved, but never regrouped.
+    store.rebucket_messages(ZoneInfo("America/New_York"))
+    store._conn.execute("UPDATE fetch_log SET needs_refetch = 0")
+    store._conn.execute(
+        "INSERT INTO fetch_log (date, platform, fetched_at) "
+        "VALUES ('2026-09-08', 'webex', '2026-09-20T12:00:00+00:00')"
+    )
+    store._conn.commit()
+    assert store.dates_with_unlinked_messages() == ["2026-09-08"]
+    store.close()
+    runner = _fake_runner()
+
+    with patch("summarizer.cli.WebexRunner", return_value=runner):
+        result = CliRunner().invoke(
+            app, ["webex", "update", "--db-path", str(db), "--until", "2026-09-09"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Regrouped 1 dates" in result.output
+    assert ActivityStore(db_path=db).dates_with_unlinked_messages() == []
+
+
+def test_a_failed_room_exits_1_and_leaves_the_dates_unfinished(
+    tmp_path: Path,
+) -> None:
+    """Dates are only marked fetched when every room was read."""
+    db = tmp_path / "f.db"
+    _late_message_db(db)
+    runner = _fake_runner(failed={"room9": "502 Bad Gateway"})
+
+    with patch("summarizer.cli.WebexRunner", return_value=runner):
+        result = CliRunner().invoke(
+            app, ["webex", "update", "--db-path", str(db), *UPDATE_ARGS]
+        )
+
+    assert result.exit_code == 1
+    assert "room9" in result.output
+    store = ActivityStore(db_path=db)
+    flagged = store._conn.execute(
+        "SELECT needs_refetch FROM fetch_log WHERE date = '2026-09-09'"
+    ).fetchone()
+    assert flagged["needs_refetch"] == 1
+
+
+def test_nothing_to_do_never_connects(tmp_path: Path) -> None:
+    """A database that is already complete is not even connected to Webex."""
+    db = tmp_path / "n.db"
+    store = ActivityStore(db_path=db)
+    store.set_meta("day_timezone", "America/New_York")
+    store._conn.execute(
+        "INSERT INTO fetch_log (date, platform, fetched_at) "
+        "VALUES ('2026-09-01', 'webex', '2026-09-03T12:00:00+00:00')"
+    )
+    store._conn.commit()
+    store.close()
+
+    with patch("summarizer.cli.WebexRunner") as runner:
+        result = CliRunner().invoke(
+            app, ["webex", "update", "--db-path", str(db), "--until", "2026-09-01"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Nothing to do" in result.output
+    runner.assert_not_called()
 
 
 def test_first_redating_needs_an_explicit_zone(tmp_path: Path) -> None:
