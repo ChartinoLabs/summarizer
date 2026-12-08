@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     PRIMARY KEY (date, platform)
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS users (
     id           TEXT PRIMARY KEY,
     display_name TEXT NOT NULL
@@ -187,6 +192,24 @@ class ActivityStore:
                 self._conn.execute(f"ALTER TABLE meetings ADD COLUMN {col} {col_type}")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+    # ------------------------------------------------------------------
+    # Metadata (pinned settings)
+    # ------------------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        """Return a stored setting, or None if it was never set."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,)
+        ).fetchone()
+        return None if row is None else row["value"]
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Store a setting, replacing any earlier value."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+        )
+        self._conn.commit()
 
     # ------------------------------------------------------------------
     # Cache queries
