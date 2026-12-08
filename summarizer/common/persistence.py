@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from summarizer.common.dayzone import SETTLE_HOURS, fetch_is_final
+from summarizer.common.dayzone import SETTLE_HOURS, fetch_is_final, zone_date
 from summarizer.common.models import (
     Change,
     ChangeType,
@@ -478,6 +478,71 @@ class ActivityStore:
                 )
                 cur.execute("DELETE FROM conversations WHERE id = ?", (convo_id,))
 
+    def rebucket_messages(
+        self, zone: ZoneInfo, dry_run: bool = False
+    ) -> dict[str, int]:
+        """Re-date messages that were bucketed in a different zone.
+
+        A message whose stored ``date`` differs from its date in ``zone`` gets
+        the new date and leaves its old conversation (emptied conversations are
+        deleted). The webex ``fetch_log`` rows of the old and new dates are
+        removed so the next update groups those days again. Stored instants are
+        never changed, and message rows are never deleted.
+
+        Returns ``{"moved": n, "dates_touched": m}``; ``dry_run`` writes nothing.
+        """
+        moves: list[tuple[str, str, str]] = []
+        for row in self._conn.execute("SELECT id, date, timestamp FROM messages"):
+            try:
+                new_date = zone_date(row["timestamp"], zone)
+            except ValueError:
+                logger.warning("Message %s has an unreadable timestamp", row["id"])
+                continue
+            if new_date != row["date"]:
+                moves.append((row["id"], row["date"], new_date))
+        touched = {d for _, old, new in moves for d in (old, new)}
+        result = {"moved": len(moves), "dates_touched": len(touched)}
+        if dry_run or not moves:
+            return result
+
+        cur = self._conn.cursor()
+        try:
+            cur.execute("BEGIN")
+            old_dates = {old for _, old, _ in moves}
+            for message_id, _, new_date in moves:
+                cur.execute(
+                    "DELETE FROM conversation_messages WHERE message_id = ?",
+                    (message_id,),
+                )
+                cur.execute(
+                    "UPDATE messages SET date = ?, conversation_id = NULL WHERE id = ?",
+                    (new_date, message_id),
+                )
+            for date in old_dates:
+                emptied = "SELECT id FROM conversations WHERE date = ? AND NOT EXISTS "
+                emptied += (
+                    "(SELECT 1 FROM conversation_messages cm "
+                    "WHERE cm.conversation_id = conversations.id)"
+                )
+                for table, column in (
+                    ("conversation_participants", "conversation_id"),
+                    ("conversations", "id"),
+                ):
+                    cur.execute(
+                        f"DELETE FROM {table} WHERE {column} IN ({emptied})",  # noqa: S608
+                        (date,),
+                    )
+            for date in touched:
+                cur.execute(
+                    "DELETE FROM fetch_log WHERE date = ? AND platform = 'webex'",
+                    (date,),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return result
+
     def load_webex_messages(self, date: str) -> list[Message]:
         """Load every stored message of a date, oldest first.
 
@@ -526,6 +591,32 @@ class ActivityStore:
             self.store_webex_meetings(date, fresh, replace=False)
         return len(fresh)
 
+    @staticmethod
+    def _meetings_starting_on(date: str, meetings: list[Meeting]) -> list[Meeting]:
+        """Keep only meetings whose actual start date is ``date``.
+
+        Defense-in-depth: the upstream Webex meetings API has historically
+        returned extra meetings outside the requested window
+        (meetingType=meeting ignores from/to filters), and silently storing
+        those under the sync date would duplicate them across every
+        subsequent day's sync.
+        """
+        kept: list[Meeting] = []
+        for meeting in meetings:
+            actual_date = meeting.start_time.date().isoformat()
+            if actual_date != date:
+                logger.warning(
+                    "Skipping meeting '%s' (id=%s) for date %s — "
+                    "actual start date is %s",
+                    meeting.title,
+                    meeting.id,
+                    date,
+                    actual_date,
+                )
+                continue
+            kept.append(meeting)
+        return kept
+
     def store_webex_meetings(
         self, date: str, meetings: list[Meeting], replace: bool = True
     ) -> None:
@@ -542,27 +633,7 @@ class ActivityStore:
             if replace:
                 self._clear_meeting_data(cur, date)
 
-            # Defense-in-depth: skip any meeting whose actual start date does
-            # not match the sync's target date. The upstream Webex meetings
-            # API has historically returned extra meetings outside the
-            # requested window (meetingType=meeting ignores from/to filters),
-            # and silently storing those under the sync date would duplicate
-            # them across every subsequent day's sync.
-            filtered_meetings: list[Meeting] = []
-            for meeting in meetings:
-                actual_date = meeting.start_time.date().isoformat()
-                if actual_date != date:
-                    logger.warning(
-                        "Skipping meeting '%s' (id=%s) for date %s — "
-                        "actual start date is %s",
-                        meeting.title,
-                        meeting.id,
-                        date,
-                        actual_date,
-                    )
-                    continue
-                filtered_meetings.append(meeting)
-            meetings = filtered_meetings
+            meetings = self._meetings_starting_on(date, meetings)
 
             for meeting in meetings:
                 # Prefix meeting ID with date to ensure global uniqueness

@@ -1,0 +1,118 @@
+"""Messages bucketed in another zone are moved to their date in the pinned zone."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from summarizer.common.models import Conversation, Message, SpaceType, User
+from summarizer.common.persistence import ActivityStore
+
+NY = ZoneInfo("America/New_York")
+BOB = User(id="bob", display_name="Bob")
+SEP8 = "2026-09-08"
+SEP9 = "2026-09-09"
+# 21:30 on Sep 8 in New York is 03:30 on Sep 9 in Paris (a +02:00 laptop).
+LATE_EVENING = datetime(2026, 9, 9, 1, 30, tzinfo=UTC)
+NOON = datetime(2026, 9, 8, 16, 0, tzinfo=UTC)
+
+
+@pytest.fixture()
+def store(tmp_path: Path) -> ActivityStore:
+    """Create an ActivityStore backed by a temp database."""
+    return ActivityStore(db_path=tmp_path / "t.db")
+
+
+def _msg(msg_id: str, when: datetime) -> Message:
+    return Message(
+        id=msg_id,
+        space_id="s1",
+        space_type=SpaceType.GROUP,
+        space_name="s1",
+        sender=BOB,
+        recipients=[],
+        timestamp=when,
+        content="hi",
+    )
+
+
+def _store_day(store: ActivityStore, date: str, messages: list[Message]) -> None:
+    convo = Conversation(
+        id=f"c-{date}",
+        space_id="s1",
+        space_type=SpaceType.GROUP,
+        participants=[BOB],
+        messages=messages,
+        start_time=messages[0].timestamp,
+        end_time=messages[-1].timestamp,
+        duration_seconds=0,
+    )
+    store.store_webex_conversations(date, [convo])
+
+
+def _dates(store: ActivityStore) -> dict[str, str]:
+    rows = store._conn.execute("SELECT id, date FROM messages").fetchall()
+    return {r["id"]: r["date"] for r in rows}
+
+
+def test_message_at_2130_edt_stored_as_next_day_cest_is_moved_back(
+    store: ActivityStore,
+) -> None:
+    """The message goes back to Sep 8 and leaves Sep 9's conversation."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+
+    result = store.rebucket_messages(NY)
+
+    assert result == {"moved": 1, "dates_touched": 2}
+    assert _dates(store) == {"late": SEP8}
+    assert store.load_webex_conversations(SEP9) == []
+    assert [m.id for m in store.load_webex_messages(SEP8)] == ["late"]
+
+
+def test_dry_run_changes_nothing(store: ActivityStore) -> None:
+    """A dry run reports the move and writes nothing."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+
+    result = store.rebucket_messages(NY, dry_run=True)
+
+    assert result == {"moved": 1, "dates_touched": 2}
+    assert _dates(store) == {"late": SEP9}
+    assert len(store.load_webex_conversations(SEP9)) == 1
+
+
+def test_touched_dates_lose_their_fetch_log_row(store: ActivityStore) -> None:
+    """Both dates are fetched again by the next update."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+    _store_day(
+        store, "2026-09-10", [_msg("other", datetime(2026, 9, 10, 16, tzinfo=UTC))]
+    )
+
+    store.rebucket_messages(NY)
+
+    rows = store._conn.execute(
+        "SELECT date FROM fetch_log WHERE platform = 'webex'"
+    ).fetchall()
+    assert {r["date"] for r in rows} == {"2026-09-10"}
+
+
+def test_instants_are_not_changed(store: ActivityStore) -> None:
+    """Only the date column moves; the stored instant stays byte for byte."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+    before = store._conn.execute("SELECT timestamp FROM messages").fetchone()[0]
+
+    store.rebucket_messages(NY)
+
+    after = store._conn.execute("SELECT timestamp FROM messages").fetchone()[0]
+    assert after == before
+
+
+def test_correctly_dated_messages_are_left_alone(store: ActivityStore) -> None:
+    """Nothing moves, and no fetch_log row is deleted."""
+    _store_day(store, SEP8, [_msg("noon", NOON)])
+
+    result = store.rebucket_messages(NY)
+
+    assert result == {"moved": 0, "dates_touched": 0}
+    assert _dates(store) == {"noon": SEP8}
+    assert store._conn.execute("SELECT COUNT(*) FROM fetch_log").fetchone()[0] == 1
