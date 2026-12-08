@@ -234,3 +234,43 @@ def test_client_error_is_not_retried() -> None:
 
     assert fetch.call_count == 1
     assert "2026-09-01" in report.failed
+
+
+def test_default_start_includes_dates_a_redating_will_touch(
+    store: ActivityStore,
+) -> None:
+    """Touched dates before the first fetch record are still planned."""
+    _log(store, "2026-09-05", "2026-09-07T12:00:00+00:00")
+
+    dates = dates_to_update(
+        store, NY, None, "2026-09-05", "2026-09-10", refetch={"2026-09-02"}
+    )
+
+    assert dates[:2] == ["2026-09-02", "2026-09-03"]
+
+
+def test_default_start_includes_stored_messages_with_no_fetch_record(
+    store: ActivityStore,
+) -> None:
+    """A day holding messages but no fetch record (after a failed re-dating)."""
+    _store_messages(
+        store, "2026-09-01", [_msg("m", datetime(2026, 9, 1, 16, tzinfo=UTC))]
+    )
+    store._conn.execute("DELETE FROM fetch_log")
+    store._conn.commit()
+    _log(store, "2026-09-03", "2026-09-05T12:00:00+00:00")
+
+    dates = dates_to_update(store, NY, None, "2026-09-03", "2026-09-10")
+
+    assert dates == ["2026-09-01", "2026-09-02"]
+
+
+def test_include_final_plans_every_date_in_range(store: ActivityStore) -> None:
+    """With include_final a final day is planned again."""
+    _log(store, "2026-09-01", "2026-09-02T12:00:00+00:00")
+
+    dates = dates_to_update(
+        store, NY, None, "2026-09-02", "2026-09-10", include_final=True
+    )
+
+    assert dates == ["2026-09-01", "2026-09-02"]

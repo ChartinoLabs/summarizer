@@ -124,3 +124,16 @@ def test_plan_lists_each_move_without_writing(store: ActivityStore) -> None:
 
     assert store.plan_rebucket(NY) == [("late", SEP9, SEP8)]
     assert _dates(store) == {"late": SEP9}
+
+
+def test_bounds_limit_which_moves_are_planned(store: ActivityStore) -> None:
+    """Only messages whose stored date is inside since..until are moved."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+
+    assert store.plan_rebucket(NY, since="2026-09-10") == []
+    assert store.plan_rebucket(NY, until="2026-09-08") == []
+    assert store.plan_rebucket(NY, since=SEP9, until=SEP9) == [("late", SEP9, SEP8)]
+    assert store.rebucket_messages(NY, since="2026-09-10") == {
+        "moved": 0,
+        "dates_touched": 0,
+    }

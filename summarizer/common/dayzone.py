@@ -53,7 +53,10 @@ def detect_system_zone() -> ZoneInfo | None:
 
 
 def resolve_day_zone(
-    store: "ActivityStore", override: str | None = None, pin_override: bool = False
+    store: "ActivityStore",
+    override: str | None = None,
+    pin_override: bool = False,
+    pin_detected: bool = True,
 ) -> ZoneInfo:
     """Pick the zone days are cut in.
 
@@ -65,6 +68,8 @@ def resolve_day_zone(
         store: The store holding the pin.
         override: An explicit zone name, for example from a CLI option.
         pin_override: Store ``override`` as the pinned zone.
+        pin_detected: Store the detected system zone as the pinned zone. Commands
+            that write nothing pass False so a guess is never remembered.
 
     Returns:
         The zone to use.
@@ -87,8 +92,9 @@ def resolve_day_zone(
     if detected is None:
         logger.warning("No system time zone found; using UTC for this run (not pinned)")
         return ZoneInfo("UTC")
-    store.set_meta(DAY_ZONE_META_KEY, detected.key)
-    logger.info("Pinned day zone %s", detected.key)
+    if pin_detected:
+        store.set_meta(DAY_ZONE_META_KEY, detected.key)
+        logger.info("Pinned day zone %s", detected.key)
     return detected
 
 

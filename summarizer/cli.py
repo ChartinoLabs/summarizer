@@ -1,6 +1,7 @@
 """CLI definition for the application."""
 
 import logging
+import os
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -772,6 +773,13 @@ def webex_update(
         bool,
         typer.Option(help="Re-date stored messages that were cut in another zone"),
     ] = True,
+    include_final: Annotated[
+        bool,
+        typer.Option(
+            help="Also fetch days that are already final, to repair them. Safe: "
+            "fetches are merged."
+        ),
+    ] = False,
     meetings: Annotated[
         bool, typer.Option(help="Also add meetings not stored yet")
     ] = True,
@@ -803,33 +811,56 @@ def webex_update(
     fetch is missing or happened before the day was over. Chats are merged, so
     nothing already stored is lost; stored meetings are never replaced.
     """
-    from summarizer.common.dayzone import resolve_day_zone
+    from summarizer.common.dayzone import (
+        DAY_ZONE_ENV,
+        DAY_ZONE_META_KEY,
+        detect_system_zone,
+        resolve_day_zone,
+    )
     from summarizer.webex.updater import dates_to_update, quiet_console, run_update
 
     store = ActivityStore(db_path=db_path)
     try:
+        explicit = bool(day_timezone or os.environ.get(DAY_ZONE_ENV))
+        had_pin = store.get_meta(DAY_ZONE_META_KEY) is not None
         zone = resolve_day_zone(
             store,
             override=day_timezone,
             pin_override=bool(day_timezone) and not dry_run,
+            pin_detected=False,
         )
         typer.echo(f"Day zone: {zone.key}")
-        touched: set[str] = set()
-        if rebucket:
-            if dry_run:
-                moves = store.plan_rebucket(zone)
-                touched = {d for _, old, new in moves for d in (old, new)}
-                moved = {"moved": len(moves), "dates_touched": len(touched)}
-            else:
-                moved = store.rebucket_messages(zone)
-            verb = "would move" if dry_run else "moved"
+        moves = store.plan_rebucket(zone, since, until) if rebucket else []
+        touched = {d for _, old, new in moves for d in (old, new)}
+        if moves and not (explicit or had_pin):
             typer.echo(
-                f"Re-dating: {verb} {moved['moved']} messages "
-                f"({moved['dates_touched']} dates touched)"
+                f"{len(moves)} messages would move to another date in {zone.key}, "
+                "a zone guessed from this computer. Pass --day-timezone Region/City "
+                "to say which zone your days are cut in.",
+                err=True,
+            )
+            raise typer.Exit(2)
+        if not (dry_run or had_pin or explicit) and detect_system_zone() is not None:
+            store.set_meta(DAY_ZONE_META_KEY, zone.key)
+        if rebucket:
+            verb = "would move" if dry_run else "moving"
+            typer.echo(
+                f"Re-dating: {verb} {len(moves)} messages "
+                f"({len(touched)} dates touched)"
             )
         today = datetime.now(zone).date().isoformat()
-        dates = dates_to_update(store, zone, since, until, today, refetch=touched)
+        dates = dates_to_update(
+            store,
+            zone,
+            since,
+            until,
+            today,
+            refetch=touched,
+            include_final=include_final,
+        )
         typer.echo(f"{len(dates)} dates to fetch")
+        if moves and not dry_run:
+            store.rebucket_messages(zone, since=since, until=until)
 
         def fetch_day(date: str) -> None:
             runner = _day_runner(
@@ -895,7 +926,7 @@ def webex_verify(
 
     store = ActivityStore(db_path=db_path)
     try:
-        zone = resolve_day_zone(store)
+        zone = resolve_day_zone(store, pin_detected=False)
         today = datetime.now(zone).date()
         first = date_cls.fromisoformat(since) if since else today - timedelta(days=14)
         last = date_cls.fromisoformat(until) if until else today

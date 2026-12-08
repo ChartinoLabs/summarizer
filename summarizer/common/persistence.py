@@ -478,8 +478,14 @@ class ActivityStore:
                 )
                 cur.execute("DELETE FROM conversations WHERE id = ?", (convo_id,))
 
-    def plan_rebucket(self, zone: ZoneInfo) -> list[tuple[str, str, str]]:
-        """List ``(message id, stored date, date in zone)`` for each message to move."""
+    def plan_rebucket(
+        self, zone: ZoneInfo, since: str | None = None, until: str | None = None
+    ) -> list[tuple[str, str, str]]:
+        """List ``(message id, stored date, date in zone)`` for each message to move.
+
+        ``since`` and ``until`` limit the plan to messages whose stored date is
+        inside that range (inclusive).
+        """
         moves: list[tuple[str, str, str]] = []
         for row in self._conn.execute("SELECT id, date, timestamp FROM messages"):
             try:
@@ -487,12 +493,19 @@ class ActivityStore:
             except ValueError:
                 logger.warning("Message %s has an unreadable timestamp", row["id"])
                 continue
-            if new_date != row["date"]:
-                moves.append((row["id"], row["date"], new_date))
+            if new_date == row["date"]:
+                continue
+            if (since and row["date"] < since) or (until and row["date"] > until):
+                continue
+            moves.append((row["id"], row["date"], new_date))
         return moves
 
     def rebucket_messages(
-        self, zone: ZoneInfo, dry_run: bool = False
+        self,
+        zone: ZoneInfo,
+        dry_run: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, int]:
         """Re-date messages that were bucketed in a different zone.
 
@@ -504,7 +517,7 @@ class ActivityStore:
 
         Returns ``{"moved": n, "dates_touched": m}``; ``dry_run`` writes nothing.
         """
-        moves = self.plan_rebucket(zone)
+        moves = self.plan_rebucket(zone, since, until)
         touched = {d for _, old, new in moves for d in (old, new)}
         result = {"moved": len(moves), "dates_touched": len(touched)}
         if dry_run or not moves:

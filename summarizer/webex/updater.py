@@ -107,32 +107,38 @@ def dates_to_update(
     until: str | None,
     today: str,
     refetch: Collection[str] = (),
+    include_final: bool = False,
 ) -> list[str]:
     """Return the dates an update must fetch, oldest first.
 
     The range runs from ``since`` (default: the earliest date with a Webex fetch,
     or today when there is none) to ``until`` (default: ``today``). A date is kept
     unless its fetch is final under the settle rule. Dates in ``refetch`` are kept
-    even when final (a re-dating is about to clear their fetch record).
+    even when final (a re-dating is about to clear their fetch record), and with
+    ``include_final`` every date in the range is kept.
     """
-    first = since or _earliest_fetch(store) or today
+    first = since or _earliest_date(store, refetch) or today
     last = until or today
     start, end = date_cls.fromisoformat(first), date_cls.fromisoformat(last)
     dates: list[str] = []
     day = start
     while day <= end:
         iso = day.isoformat()
-        if iso in refetch or not store.webex_fetch_is_final(iso, zone):
+        if include_final or iso in refetch or not store.webex_fetch_is_final(iso, zone):
             dates.append(iso)
         day += timedelta(days=1)
     return dates
 
 
-def _earliest_fetch(store: ActivityStore) -> str | None:
+def _earliest_date(store: ActivityStore, extra: Collection[str]) -> str | None:
+    """Earliest date with a webex fetch record or stored messages, or in ``extra``."""
     row = store._conn.execute(
-        "SELECT MIN(date) AS first FROM fetch_log WHERE platform = 'webex'"
+        "SELECT MIN(first) AS first FROM ("
+        "SELECT MIN(date) AS first FROM fetch_log WHERE platform = 'webex' "
+        "UNION ALL SELECT MIN(date) FROM messages)"
     ).fetchone()
-    return row["first"] if row else None
+    candidates = [d for d in (row["first"] if row else None, *extra) if d]
+    return min(candidates) if candidates else None
 
 
 def run_update(
