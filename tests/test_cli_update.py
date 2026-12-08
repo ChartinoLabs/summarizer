@@ -114,3 +114,28 @@ def test_dry_run_plans_dates_a_rebucket_would_touch(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "2 dates to fetch" in result.output
+
+
+def test_verify_reports_a_failed_day_and_continues(tmp_path: Path) -> None:
+    """A Webex error on one day is reported; the next day is still checked."""
+    from unittest.mock import MagicMock
+
+    db = tmp_path / "v.db"
+    ActivityStore(db_path=db).close()
+    broken, working = MagicMock(), MagicMock()
+    broken.get_activity.side_effect = RuntimeError("502 Bad Gateway")
+    working.config.target_date = None
+    working.get_activity.return_value = []
+
+    with patch("summarizer.cli.WebexRunner", side_effect=[broken, working]):
+        result = CliRunner().invoke(
+            app,
+            [
+                "webex", "verify", "--db-path", str(db),
+                "--since", "2026-09-01", "--until", "2026-09-02",
+            ],
+        )  # fmt: skip
+
+    assert result.exit_code == 1
+    assert "2026-09-01  ERROR: 502 Bad Gateway" in result.output
+    assert "2026-09-02  api=0 db=0" in result.output

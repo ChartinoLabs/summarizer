@@ -887,14 +887,25 @@ def webex_verify(
         with quiet_console():
             while day <= last:
                 iso = day.isoformat()
-                runner = _day_runner(
-                    iso, user_email or "", webex_token, client_id, client_secret, False
-                )
-                runner.connect()
-                api_messages = runner.get_activity(
-                    runner.config.target_date, zone, True
-                )
-                diff = verify_day(store, zone, iso, api_messages)
+                try:
+                    runner = _day_runner(
+                        iso,
+                        user_email or "",
+                        webex_token,
+                        client_id,
+                        client_secret,
+                        False,
+                    )
+                    runner.connect()
+                    api_messages = runner.get_activity(
+                        runner.config.target_date, zone, True
+                    )
+                    diff = verify_day(store, zone, iso, api_messages)
+                except Exception as exc:
+                    typer.echo(f"{iso}  ERROR: {exc}")
+                    differing += 1
+                    day += timedelta(days=1)
+                    continue
                 status = "ok" if diff.clean else "DIFFERS"
                 typer.echo(
                     f"{iso}  api={diff.api_count} db={diff.db_count} "
@@ -904,7 +915,7 @@ def webex_verify(
                 differing += 0 if diff.clean else 1
                 day += timedelta(days=1)
         if differing:
-            typer.echo(f"{differing} days differ", err=True)
+            typer.echo(f"{differing} days differ or failed", err=True)
             raise typer.Exit(1)
     finally:
         store.close()
