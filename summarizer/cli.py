@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 from summarizer.common.logging import setup_logging
 from summarizer.common.models import ChangeType
+from summarizer.common.persistence import DB_PATH, ActivityStore
 from summarizer.github.config import GithubConfig
 from summarizer.github.runner import GithubRunner
 from summarizer.webex.config import WebexConfig
@@ -708,6 +709,199 @@ def webex_oauth_status(
     except Exception as e:
         typer.echo(f"❌ Status check failed: {e}", err=True)
         raise typer.Exit(1) from e
+
+
+def _day_runner(
+    date: str,
+    user_email: str,
+    webex_token: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+    include_meetings: bool,
+) -> WebexRunner:
+    """Build a runner for one date, with the same settings the other commands use."""
+    config = WebexConfig(
+        user_email=user_email,
+        target_date=datetime.strptime(date, "%Y-%m-%d"),
+        webex_token=webex_token,
+        oauth_client_id=client_id,
+        oauth_client_secret=client_secret,
+        all_messages=True,
+        include_meetings=include_meetings,
+    )
+    return WebexRunner(config)
+
+
+@webex_app.command("update")
+def webex_update(
+    since: Annotated[
+        str | None,
+        typer.Option(help="First date, YYYY-MM-DD (default: first synced date)"),
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option(help="Last date, YYYY-MM-DD (default: today)")
+    ] = None,
+    day_timezone: Annotated[
+        str | None,
+        typer.Option(
+            help="IANA zone days are cut in, e.g. America/New_York. Pinned in the "
+            "database; later runs use it."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Show what would change; write nothing")
+    ] = False,
+    rebucket: Annotated[
+        bool,
+        typer.Option(help="Re-date stored messages that were cut in another zone"),
+    ] = True,
+    meetings: Annotated[
+        bool, typer.Option(help="Also add meetings not stored yet")
+    ] = True,
+    stop_on_error: Annotated[
+        bool, typer.Option(help="Stop at the first failed date")
+    ] = False,
+    user_email: Annotated[
+        str | None, typer.Option(envvar="USER_EMAIL", help="Webex user email")
+    ] = None,
+    webex_token: Annotated[
+        str | None, typer.Option(envvar="WEBEX_TOKEN", help="Webex token")
+    ] = None,
+    client_id: Annotated[
+        str | None, typer.Option(envvar="WEBEX_OAUTH_CLIENT_ID", help="OAuth client ID")
+    ] = None,
+    client_secret: Annotated[
+        str | None,
+        typer.Option(
+            envvar="WEBEX_OAUTH_CLIENT_SECRET",
+            help="OAuth client secret",
+            hide_input=True,
+        ),
+    ] = None,
+    db_path: Annotated[Path, typer.Option(help="Activity database")] = DB_PATH,
+) -> None:
+    """Bring the database up to date: fill gaps and re-fetch unfinished days.
+
+    Covers every date from the first synced one (or --since) to today whose
+    fetch is missing or happened before the day was over. Chats are merged, so
+    nothing already stored is lost; stored meetings are never replaced.
+    """
+    from summarizer.common.dayzone import resolve_day_zone
+    from summarizer.webex.updater import dates_to_update, quiet_console, run_update
+
+    store = ActivityStore(db_path=db_path)
+    try:
+        zone = resolve_day_zone(
+            store,
+            override=day_timezone,
+            pin_override=bool(day_timezone) and not dry_run,
+        )
+        typer.echo(f"Day zone: {zone.key}")
+        if rebucket:
+            moved = store.rebucket_messages(zone, dry_run=dry_run)
+            verb = "would move" if dry_run else "moved"
+            typer.echo(
+                f"Re-dating: {verb} {moved['moved']} messages "
+                f"({moved['dates_touched']} dates touched)"
+            )
+        today = datetime.now(zone).date().isoformat()
+        dates = dates_to_update(store, zone, since, until, today)
+        typer.echo(f"{len(dates)} dates to fetch")
+
+        def fetch_day(date: str) -> None:
+            runner = _day_runner(
+                date, user_email or "", webex_token, client_id, client_secret, meetings
+            )
+            typer.echo(f"  {date} ...", nl=False)
+            runner.run(include_meetings=meetings, force_refresh=True)
+            typer.echo(" done")
+
+        with quiet_console():
+            report = run_update(
+                dates, fetch_day, stop_on_error=stop_on_error, dry_run=dry_run
+            )
+        if dry_run:
+            for date in report.planned:
+                typer.echo(f"  {date}")
+            return
+        typer.echo(f"Fetched {len(report.done)} dates, {len(report.failed)} failed")
+        for date, error in report.failed.items():
+            typer.echo(f"  {date}: {error}", err=True)
+        if report.failed:
+            raise typer.Exit(1)
+    finally:
+        store.close()
+
+
+@webex_app.command("verify")
+def webex_verify(
+    since: Annotated[
+        str | None, typer.Option(help="First date, YYYY-MM-DD (default: 14 days ago)")
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option(help="Last date, YYYY-MM-DD (default: today)")
+    ] = None,
+    user_email: Annotated[
+        str | None, typer.Option(envvar="USER_EMAIL", help="Webex user email")
+    ] = None,
+    webex_token: Annotated[
+        str | None, typer.Option(envvar="WEBEX_TOKEN", help="Webex token")
+    ] = None,
+    client_id: Annotated[
+        str | None, typer.Option(envvar="WEBEX_OAUTH_CLIENT_ID", help="OAuth client ID")
+    ] = None,
+    client_secret: Annotated[
+        str | None,
+        typer.Option(
+            envvar="WEBEX_OAUTH_CLIENT_SECRET",
+            help="OAuth client secret",
+            hide_input=True,
+        ),
+    ] = None,
+    db_path: Annotated[Path, typer.Option(help="Activity database")] = DB_PATH,
+) -> None:
+    """Compare what the Webex API returns with the database; write nothing.
+
+    Exits with code 1 when any day has a message the database lacks or holds
+    under another date.
+    """
+    from datetime import date as date_cls
+
+    from summarizer.common.dayzone import resolve_day_zone
+    from summarizer.webex.updater import quiet_console, verify_day
+
+    store = ActivityStore(db_path=db_path)
+    try:
+        zone = resolve_day_zone(store)
+        today = datetime.now(zone).date()
+        first = date_cls.fromisoformat(since) if since else today - timedelta(days=14)
+        last = date_cls.fromisoformat(until) if until else today
+        differing = 0
+        day = first
+        with quiet_console():
+            while day <= last:
+                iso = day.isoformat()
+                runner = _day_runner(
+                    iso, user_email or "", webex_token, client_id, client_secret, False
+                )
+                runner.connect()
+                api_messages = runner.get_activity(
+                    runner.config.target_date, zone, True
+                )
+                diff = verify_day(store, zone, iso, api_messages)
+                status = "ok" if diff.clean else "DIFFERS"
+                typer.echo(
+                    f"{iso}  api={diff.api_count} db={diff.db_count} "
+                    f"missing={len(diff.missing_ids)} "
+                    f"misdated={len(diff.misdated_ids)}  {status}"
+                )
+                differing += 0 if diff.clean else 1
+                day += timedelta(days=1)
+        if differing:
+            typer.echo(f"{differing} days differ", err=True)
+            raise typer.Exit(1)
+    finally:
+        store.close()
 
 
 @app.command()
