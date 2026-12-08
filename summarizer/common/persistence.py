@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     date     TEXT NOT NULL,
     platform TEXT NOT NULL,
     fetched_at TEXT NOT NULL,
+    needs_refetch INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (date, platform)
 );
 
@@ -209,6 +211,13 @@ class ActivityStore:
                 self._conn.execute(f"ALTER TABLE meetings ADD COLUMN {col} {col_type}")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+        try:
+            self._conn.execute(
+                "ALTER TABLE fetch_log ADD COLUMN needs_refetch "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+        except sqlite3.OperationalError:
+            pass  # Column already exists
 
     # ------------------------------------------------------------------
     # Metadata (pinned settings)
@@ -253,16 +262,38 @@ class ActivityStore:
     ) -> bool:
         """Return True if the date's Webex fetch came after the day ended.
 
-        False when the date was never fetched, or was fetched before the day's end
-        plus ``settle_hours`` (so its chats may still be incomplete).
+        False when the date was never fetched, was fetched before the day's end
+        plus ``settle_hours`` (so its chats may still be incomplete), or is flagged
+        ``needs_refetch`` (it was re-dated and its fetch covered another cut).
         """
         row = self._conn.execute(
-            "SELECT fetched_at FROM fetch_log WHERE date = ? AND platform = 'webex'",
+            "SELECT fetched_at, needs_refetch FROM fetch_log "
+            "WHERE date = ? AND platform = 'webex'",
             (date,),
         ).fetchone()
-        if row is None:
+        if row is None or row["needs_refetch"]:
             return False
         return fetch_is_final(date, row["fetched_at"], zone, settle_hours)
+
+    def mark_needs_refetch(self, dates: Iterable[str]) -> None:
+        """Flag dates that have a fetch record so the next update fetches them again."""
+        self._conn.executemany(
+            "UPDATE fetch_log SET needs_refetch = 1 "
+            "WHERE date = ? AND platform = 'webex'",
+            [(d,) for d in dates],
+        )
+        self._conn.commit()
+
+    def mark_dates_fetched(self, dates: Iterable[str]) -> None:
+        """Record dates as fetched now and clear their ``needs_refetch`` flag."""
+        now = datetime.now(UTC).isoformat()
+        self._conn.executemany(
+            """INSERT OR REPLACE INTO fetch_log
+               (date, platform, fetched_at, needs_refetch)
+               VALUES (?, 'webex', ?, 0)""",
+            [(d, now) for d in dates],
+        )
+        self._conn.commit()
 
     def has_webex_meetings(self, date: str) -> bool:
         """Check whether any Webex meeting is stored for a date."""
@@ -312,7 +343,10 @@ class ActivityStore:
     # ------------------------------------------------------------------
 
     def store_webex_conversations(
-        self, date: str, conversations: list[Conversation]
+        self,
+        date: str,
+        conversations: list[Conversation],
+        mark_fetched: bool = True,
     ) -> None:
         """Store Webex conversations and their messages for a date.
 
@@ -323,6 +357,10 @@ class ActivityStore:
         detached from that date's conversations; conversations left empty by the
         move are deleted. Callers that want the whole day grouped pass the union
         of stored and fetched messages (see ``merge_messages``).
+
+        ``mark_fetched`` records the date as fetched now and clears its
+        ``needs_refetch`` flag; pass False when regrouping stored messages, which
+        is not a fetch and must not change the fetch record.
         """
         now = datetime.now(UTC).isoformat()
         cur = self._conn.cursor()
@@ -421,11 +459,13 @@ class ActivityStore:
                         (db_convo_id, msg.id, pos),
                     )
 
-            cur.execute(
-                """INSERT OR REPLACE INTO fetch_log (date, platform, fetched_at)
-                   VALUES (?, 'webex', ?)""",
-                (date, now),
-            )
+            if mark_fetched:
+                cur.execute(
+                    """INSERT OR REPLACE INTO fetch_log
+                       (date, platform, fetched_at, needs_refetch)
+                       VALUES (?, 'webex', ?, 0)""",
+                    (date, now),
+                )
             self._conn.commit()
             logger.info(
                 "Stored %d Webex conversations for %s", len(conversations), date
@@ -513,14 +553,17 @@ class ActivityStore:
         dry_run: bool = False,
         since: str | None = None,
         until: str | None = None,
+        group_fn: Callable[[list[Message]], list[Conversation]] | None = None,
     ) -> dict[str, int]:
         """Re-date messages that were bucketed in a different zone.
 
         A message whose stored ``date`` differs from its date in ``zone`` gets
         the new date and leaves its old conversation (emptied conversations are
-        deleted). The webex ``fetch_log`` rows of the old and new dates are
-        removed so the next update groups those days again. Stored instants are
-        never changed, and message rows are never deleted.
+        deleted). Touched dates keep their fetch record but are flagged
+        ``needs_refetch``, since their fetch covered another cut of the day. With
+        ``group_fn`` every touched date is then regrouped from its stored
+        messages, so no message is left without a conversation. Stored instants
+        are never changed, and message rows are never deleted.
 
         Returns ``{"moved": n, "dates_touched": m}``; ``dry_run`` writes nothing.
         """
@@ -557,16 +600,55 @@ class ActivityStore:
                         f"DELETE FROM {table} WHERE {column} IN ({emptied})",  # noqa: S608
                         (date,),
                     )
-            for date in touched:
-                cur.execute(
-                    "DELETE FROM fetch_log WHERE date = ? AND platform = 'webex'",
-                    (date,),
-                )
+            cur.executemany(
+                "UPDATE fetch_log SET needs_refetch = 1 "
+                "WHERE date = ? AND platform = 'webex'",
+                [(d,) for d in touched],
+            )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
             raise
+        if group_fn is not None:
+            self.regroup_dates(sorted(touched), group_fn)
         return result
+
+    def dates_with_unlinked_messages(self) -> list[str]:
+        """Return the dates holding a message that no conversation of its date shows."""
+        rows = self._conn.execute(
+            """SELECT DISTINCT m.date FROM messages m
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM conversation_messages cm
+                   JOIN conversations c ON c.id = cm.conversation_id
+                   WHERE cm.message_id = m.id AND c.date = m.date)
+               ORDER BY m.date"""
+        ).fetchall()
+        return [r["date"] for r in rows]
+
+    def regroup_dates(
+        self,
+        dates: Iterable[str],
+        group_fn: Callable[[list[Message]], list[Conversation]],
+    ) -> None:
+        """Rebuild each date's conversations from its stored messages, offline.
+
+        Regrouping is not a fetch: the fetch record is left exactly as it is.
+        """
+        for date in dates:
+            self.store_webex_conversations(
+                date, group_fn(self.load_webex_messages(date)), mark_fetched=False
+            )
+
+    def regroup_unlinked(
+        self, group_fn: Callable[[list[Message]], list[Conversation]]
+    ) -> list[str]:
+        """Regroup every date that holds unlinked messages; return those dates.
+
+        Repairs a re-dating that was interrupted before its regrouping finished.
+        """
+        dates = self.dates_with_unlinked_messages()
+        self.regroup_dates(dates, group_fn)
+        return dates
 
     def load_webex_messages(self, date: str) -> list[Message]:
         """Load every stored message of a date, oldest first.

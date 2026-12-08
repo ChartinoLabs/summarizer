@@ -51,6 +51,24 @@ def _store_day(store: ActivityStore, date: str, messages: list[Message]) -> None
     store.store_webex_conversations(date, [convo])
 
 
+def _group(messages: list[Message]) -> list[Conversation]:
+    """Group messages into one conversation per call (they share one space)."""
+    if not messages:
+        return []
+    return [
+        Conversation(
+            id=f"c-{messages[0].id}",
+            space_id="s1",
+            space_type=SpaceType.GROUP,
+            participants=[BOB],
+            messages=messages,
+            start_time=messages[0].timestamp,
+            end_time=messages[-1].timestamp,
+            duration_seconds=0,
+        )
+    ]
+
+
 def _dates(store: ActivityStore) -> dict[str, str]:
     rows = store._conn.execute("SELECT id, date FROM messages").fetchall()
     return {r["id"]: r["date"] for r in rows}
@@ -62,12 +80,14 @@ def test_message_at_2130_edt_stored_as_next_day_cest_is_moved_back(
     """The message goes back to Sep 8 and leaves Sep 9's conversation."""
     _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
 
-    result = store.rebucket_messages(NY)
+    result = store.rebucket_messages(NY, group_fn=_group)
 
     assert result == {"moved": 1, "dates_touched": 2}
     assert _dates(store) == {"late": SEP8}
     assert store.load_webex_conversations(SEP9) == []
     assert [m.id for m in store.load_webex_messages(SEP8)] == ["late"]
+    assert [c.messages[0].id for c in store.load_webex_conversations(SEP8)] == ["late"]
+    assert store.unlinked_message_ids(SEP8) == set()
 
 
 def test_dry_run_changes_nothing(store: ActivityStore) -> None:
@@ -81,19 +101,24 @@ def test_dry_run_changes_nothing(store: ActivityStore) -> None:
     assert len(store.load_webex_conversations(SEP9)) == 1
 
 
-def test_touched_dates_lose_their_fetch_log_row(store: ActivityStore) -> None:
-    """Both dates are fetched again by the next update."""
+def test_touched_dates_keep_their_fetch_record_and_are_flagged(
+    store: ActivityStore,
+) -> None:
+    """The scrum tool still sees the day; the next update fetches it again."""
     _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
     _store_day(
         store, "2026-09-10", [_msg("other", datetime(2026, 9, 10, 16, tzinfo=UTC))]
     )
 
-    store.rebucket_messages(NY)
+    store.rebucket_messages(NY, group_fn=_group)
 
     rows = store._conn.execute(
-        "SELECT date FROM fetch_log WHERE platform = 'webex'"
+        "SELECT date, needs_refetch FROM fetch_log WHERE platform = 'webex'"
     ).fetchall()
-    assert {r["date"] for r in rows} == {"2026-09-10"}
+    assert {r["date"]: r["needs_refetch"] for r in rows} == {
+        SEP9: 1,
+        "2026-09-10": 0,
+    }
 
 
 def test_instants_are_not_changed(store: ActivityStore) -> None:
@@ -101,7 +126,7 @@ def test_instants_are_not_changed(store: ActivityStore) -> None:
     _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
     before = store._conn.execute("SELECT timestamp FROM messages").fetchone()[0]
 
-    store.rebucket_messages(NY)
+    store.rebucket_messages(NY, group_fn=_group)
 
     after = store._conn.execute("SELECT timestamp FROM messages").fetchone()[0]
     assert after == before
@@ -137,3 +162,32 @@ def test_bounds_limit_which_moves_are_planned(store: ActivityStore) -> None:
         "moved": 0,
         "dates_touched": 0,
     }
+
+
+def test_regroup_unlinked_repairs_a_half_finished_redating(
+    store: ActivityStore,
+) -> None:
+    """Messages left without a conversation are grouped again, offline."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+    store.rebucket_messages(NY)  # no group_fn: the interrupted case
+    assert store.dates_with_unlinked_messages() == [SEP8]
+
+    regrouped = store.regroup_unlinked(_group)
+
+    assert regrouped == [SEP8]
+    assert store.dates_with_unlinked_messages() == []
+    assert len(store.load_webex_conversations(SEP8)) == 1
+
+
+def test_regrouping_does_not_create_or_change_fetch_records(
+    store: ActivityStore,
+) -> None:
+    """Regrouping is not a fetch."""
+    _store_day(store, SEP9, [_msg("late", LATE_EVENING)])
+    store.rebucket_messages(NY)
+    before = store._conn.execute("SELECT date, fetched_at FROM fetch_log").fetchall()
+
+    store.regroup_unlinked(_group)
+
+    after = store._conn.execute("SELECT date, fetched_at FROM fetch_log").fetchall()
+    assert [tuple(r) for r in after] == [tuple(r) for r in before]

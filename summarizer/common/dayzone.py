@@ -148,3 +148,42 @@ def zone_date(timestamp_iso: str, zone: ZoneInfo) -> str:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return moment.astimezone(zone).strftime("%Y-%m-%d")
+
+
+def stale_fetch_dates(db_path: Path, dates: list[str], zone: ZoneInfo) -> list[str]:
+    """Return the given dates whose webex fetch is missing, unfinished or flagged.
+
+    Read only, so other tools can call it without migrating the database. A
+    date with no fetch record is not returned (nothing was cached to be stale).
+    A database that predates the ``needs_refetch`` flag is read as unflagged.
+    """
+    if not dates or not db_path.exists():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    marks = ",".join("?" * len(dates))
+    try:
+        try:
+            rows = conn.execute(
+                f"SELECT date, fetched_at, needs_refetch FROM fetch_log "  # noqa: S608
+                f"WHERE platform = 'webex' AND date IN ({marks})",
+                dates,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = [
+                (d, f, 0)
+                for d, f in conn.execute(
+                    f"SELECT date, fetched_at FROM fetch_log "  # noqa: S608
+                    f"WHERE platform = 'webex' AND date IN ({marks})",
+                    dates,
+                ).fetchall()
+            ]
+    finally:
+        conn.close()
+    return sorted(
+        date
+        for date, fetched_at, flagged in rows
+        if flagged or not fetch_is_final(date, fetched_at, zone)
+    )
