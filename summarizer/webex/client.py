@@ -2,6 +2,7 @@
 
 import logging
 import re
+import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from summarizer.common.models import (
     User,
 )
 from summarizer.webex.config import WebexConfig
+from summarizer.webex.retry import RETRY_DELAY_SECONDS, with_retries
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,15 @@ def safe_get_person(
         else:
             # Re-raise other API errors
             raise
+
+
+@dataclass
+class SweepResult:
+    """Messages read from many rooms over a window, and the rooms that failed."""
+
+    messages: list[Message]
+    failed_rooms: dict[str, str]
+    rooms_read: int
 
 
 @dataclass
@@ -199,15 +210,65 @@ class WebexClient:
                     ) from e
         return sdk_person_to_user(self._me)
 
+    _ROOMS_MAX_AGE_SECONDS = 1800
+
+    def get_all_rooms(self) -> list[Room]:
+        """Return every room once, reading the listing at most every 30 minutes.
+
+        A long update asks for the rooms many times; Webex has thousands of them
+        to page through, so the listing is kept for the life of this client.
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_rooms_cache", None)
+        if cached is not None and now - cached[0] < self._ROOMS_MAX_AGE_SECONDS:
+            return cached[1]
+        seen_room_ids: set[str] = set()
+        rooms: list[Room] = []
+        listing = self._client.rooms.list(
+            max=self.config.room_chunk_size, sortBy="lastactivity"
+        )
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold blue]Listing rooms..."),
+            TextColumn("[green]Processed: {task.completed}"),
+            BarColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Listing rooms...", total=None)
+            for room in listing:
+                progress.update(task, advance=1)
+                if room.id in seen_room_ids:
+                    continue
+                seen_room_ids.add(room.id)
+                rooms.append(room)
+        self._rooms_cache = (now, rooms)
+        logger.info("Listed %d rooms", len(rooms))
+        return rooms
+
+    def rooms_active_since(self, day_start: datetime) -> list[Room]:
+        """Return every room with activity at or after the aware ``day_start``.
+
+        The whole room list is scanned: stopping at the first old room assumes the
+        listing is strictly ordered, and one out-of-order room would hide every
+        active room after it. ``lastActivity`` is compared as an instant.
+        """
+        active_rooms: list[Room] = []
+        for room in self.get_all_rooms():
+            last_activity = room.lastActivity
+            if last_activity is None:
+                logger.debug("Room %s has no last activity, skipping", room.id)
+                continue
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=UTC)
+            if last_activity >= day_start:
+                active_rooms.append(room)
+        logger.info("Total active rooms found: %d", len(active_rooms))
+        return active_rooms
+
     def get_rooms_active_since_date(
         self, date: datetime, day_start: datetime | None = None
     ) -> list[Room]:
         """Get every room with activity at or after the start of the target day.
-
-        The whole room list is scanned: stopping at the first old room assumes the
-        listing is strictly ordered, and one out-of-order room would hide every active
-        room after it. ``lastActivity`` is compared as an instant against the start of
-        the day in the day zone, so a UTC date never decides which room is "active".
 
         Args:
             date: The target date (only its calendar day is used).
@@ -218,34 +279,83 @@ class WebexClient:
         """
         if day_start is None:
             day_start = datetime(date.year, date.month, date.day, tzinfo=UTC)
-        active_rooms: list[Room] = []
-        seen_room_ids: set[str] = set()
-        rooms = self._client.rooms.list(
-            max=self.config.room_chunk_size, sortBy="lastactivity"
-        )
+        return self.rooms_active_since(day_start)
+
+    def get_room_messages_between(
+        self, room: Room, start: datetime, end: datetime, local_tz: tzinfo
+    ) -> list[Message]:
+        """Return a room's messages created from ``start`` up to ``end`` (exclusive).
+
+        Paging starts at ``end`` and stops at the first message older than
+        ``start``, so a room is read once for a whole window of days.
+        """
+        before_iso = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        found: list[Message] = []
+        for sdk_message in self._client.messages.list(
+            roomId=room.id, before=before_iso
+        ):
+            if sdk_message.created is None:
+                logger.warning(
+                    "Message %s has no creation date, skipping", sdk_message.id
+                )
+                continue
+            created = datetime.strptime(
+                str(sdk_message.created), "%Y-%m-%dT%H:%M:%S.%fZ"
+            ).replace(tzinfo=UTC)
+            if created >= end:
+                continue
+            if created < start:
+                break
+            found.append(create_message(sdk_message, self._client, room, local_tz))
+        return found
+
+    def sweep_messages(
+        self,
+        rooms: list[Room],
+        start: datetime,
+        end: datetime,
+        local_tz: tzinfo,
+        retry_delay: float = RETRY_DELAY_SECONDS,
+        workers: int = 10,
+    ) -> SweepResult:
+        """Read every room once over ``start`` to ``end`` (a window of days).
+
+        A room that fails (after retrying transient errors) is reported in
+        ``failed_rooms`` and the other rooms' messages are still returned.
+        """
+        messages: dict[str, Message] = {}
+        failed: dict[str, str] = {}
+
+        def read(room: Room) -> list[Message]:
+            return with_retries(
+                lambda: self.get_room_messages_between(room, start, end, local_tz),
+                retry_delay,
+            )
+
         with Progress(
             SpinnerColumn(),
-            TextColumn("[bold blue]Scanning rooms for activity..."),
-            TextColumn("[green]Processed: {task.completed}"),
+            TextColumn("[bold blue]Reading rooms..."),
+            TextColumn("[green]{task.completed}/{task.total}"),
             BarColumn(),
             console=console,
         ) as progress:
-            task = progress.add_task("Scanning rooms for activity...", total=None)
-            for room in rooms:
-                progress.update(task, advance=1)
-                if room.id in seen_room_ids:
-                    continue
-                seen_room_ids.add(room.id)
-                last_activity = room.lastActivity
-                if last_activity is None:
-                    logger.debug("Room %s has no last activity, skipping", room.id)
-                    continue
-                if last_activity.tzinfo is None:
-                    last_activity = last_activity.replace(tzinfo=UTC)
-                if last_activity >= day_start:
-                    active_rooms.append(room)
-        logger.info("Total active rooms found: %d", len(active_rooms))
-        return active_rooms
+            task = progress.add_task("Reading rooms...", total=len(rooms))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(read, room): room for room in rooms}
+                for future in as_completed(futures):
+                    room = futures[future]
+                    progress.update(task, advance=1)
+                    try:
+                        for msg in future.result():
+                            messages.setdefault(msg.id, msg)
+                    except Exception as exc:
+                        logger.warning("Room %s failed: %s", room.id, exc)
+                        failed[room.id] = str(exc)
+        return SweepResult(
+            messages=sorted(messages.values(), key=lambda m: m.timestamp),
+            failed_rooms=failed,
+            rooms_read=len(rooms),
+        )
 
     def get_messages_for_rooms(
         self,
