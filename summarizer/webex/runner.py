@@ -2,6 +2,7 @@
 
 import logging
 from datetime import UTC, datetime, timedelta, tzinfo
+from pathlib import Path
 
 from webexpythonsdk.exceptions import ApiError
 
@@ -27,9 +28,15 @@ logger = logging.getLogger(__name__)
 class WebexRunner(BaseRunner):
     """Webex-specific runner implementation."""
 
-    def __init__(self, config: WebexConfig) -> None:
-        """Initialize with Webex configuration."""
+    def __init__(self, config: WebexConfig, db_path: Path | None = None) -> None:
+        """Initialize with Webex configuration.
+
+        Args:
+            config: Webex configuration.
+            db_path: Activity database to use instead of the default one.
+        """
         super().__init__(config)
+        self.db_path = db_path
         self.config: WebexConfig = config  # Type hint for better IDE support
         self.client: WebexClient | None = None
 
@@ -220,7 +227,7 @@ class WebexRunner(BaseRunner):
             )
 
         date_str = self.config.target_date.strftime("%Y-%m-%d")
-        store = ActivityStore()
+        store = ActivityStore(db_path=self.db_path) if self.db_path else ActivityStore()
         # Days are cut in one pinned, named zone, never the laptop's current offset.
         local_tz = resolve_day_zone(store)
         logger.info("Day zone is %s", local_tz)
@@ -257,6 +264,10 @@ class WebexRunner(BaseRunner):
                 message_data, context_window, user_id
             )
 
+            # Chats first: saving them is what records the date as fetched, so a
+            # failure here must not leave a day looking fetched with nothing in it.
+            store.store_webex_conversations(date_str, conversations)
+
             if include_meetings and self.config.target_date:
                 # Webex ages meetings and transcripts out of its API, so stored
                 # meetings are never replaced; only meetings not stored yet are
@@ -264,9 +275,6 @@ class WebexRunner(BaseRunner):
                 fetched_meetings = self._fetch_meetings(local_tz)
                 store.add_missing_webex_meetings(date_str, fetched_meetings)
                 meetings = store.load_webex_meetings(date_str)
-
-            # Persist to cache
-            store.store_webex_conversations(date_str, conversations)
 
         # Display results (same whether from cache or API)
         display_conversations(

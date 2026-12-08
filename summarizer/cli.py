@@ -720,6 +720,7 @@ def _day_runner(
     client_id: str | None,
     client_secret: str | None,
     include_meetings: bool,
+    db_path: Path | None = None,
 ) -> WebexRunner:
     """Build a runner for one date, with the same settings the other commands use."""
     config = WebexConfig(
@@ -731,7 +732,7 @@ def _day_runner(
         all_messages=True,
         include_meetings=include_meetings,
     )
-    return WebexRunner(config)
+    return WebexRunner(config, db_path=db_path)
 
 
 def _api_messages(
@@ -864,7 +865,13 @@ def webex_update(
 
         def fetch_day(date: str) -> None:
             runner = _day_runner(
-                date, user_email or "", webex_token, client_id, client_secret, meetings
+                date,
+                user_email or "",
+                webex_token,
+                client_id,
+                client_secret,
+                meetings,
+                db_path,
             )
             typer.echo(f"  {date} ...", nl=False)
             runner.run(include_meetings=meetings, force_refresh=True)

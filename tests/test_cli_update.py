@@ -181,7 +181,7 @@ def test_real_run_fetches_the_dates_it_just_invalidated(tmp_path: Path) -> None:
     _late_message_db(db)
     fetched: list[str] = []
 
-    def runner(config: object) -> object:
+    def runner(config: object, db_path: object = None) -> object:
         fetched.append(config.target_date.strftime("%Y-%m-%d"))  # type: ignore[attr-defined]
         return type("R", (), {"run": lambda self, **kw: None})()
 
@@ -209,7 +209,7 @@ def test_dry_run_and_real_run_plan_the_same_dates(tmp_path: Path) -> None:
     dry = CliRunner().invoke(app, [*args, "--dry-run"])
     fetched: list[str] = []
 
-    def runner(config: object) -> object:
+    def runner(config: object, db_path: object = None) -> object:
         fetched.append(config.target_date.strftime("%Y-%m-%d"))  # type: ignore[attr-defined]
         return type("R", (), {"run": lambda self, **kw: None})()
 

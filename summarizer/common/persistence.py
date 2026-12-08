@@ -725,14 +725,14 @@ class ActivityStore:
                         ),
                     )
 
-            # Update fetch log — mark meetings as part of webex platform.
-            # Meetings share the webex fetch_log entry set in
-            # store_webex_conversations. Only update if no entry yet.
-            cur.execute(
-                """INSERT OR IGNORE INTO fetch_log (date, platform, fetched_at)
-                   VALUES (?, 'webex', ?)""",
-                (date, now),
-            )
+            # A full replacement may stand alone and record the date; adding
+            # meetings never does, because only a chat save marks a date fetched.
+            if replace:
+                cur.execute(
+                    """INSERT OR IGNORE INTO fetch_log (date, platform, fetched_at)
+                       VALUES (?, 'webex', ?)""",
+                    (date, now),
+                )
             self._conn.commit()
             logger.info("Stored %d Webex meetings for %s", len(meetings), date)
 
