@@ -1,7 +1,7 @@
 """Webex-specific runner implementation."""
 
 import logging
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 
 from webexpythonsdk.exceptions import ApiError
 
@@ -13,6 +13,7 @@ from summarizer.common.console_ui import (
     display_meetings_summary,
     print_cache_indicator,
 )
+from summarizer.common.dayzone import detect_system_zone, resolve_day_zone
 from summarizer.common.grouping import group_all_conversations
 from summarizer.common.models import Conversation, Meeting, Message
 from summarizer.common.persistence import ActivityStore
@@ -196,17 +197,6 @@ class WebexRunner(BaseRunner):
         force_refresh: bool = False,
     ) -> None:
         """Run the Webex application with optional room search support."""
-        local_tz = datetime.now().astimezone().tzinfo
-        if local_tz is None:
-            console.print(
-                "[yellow]Unable to identify local timezone. Defaulting to UTC.[/]"
-            )
-            from datetime import UTC
-
-            local_tz = UTC
-
-        logger.info("Local timezone is %s", local_tz)
-
         if date_header and self.config.target_date:
             from summarizer.common.console_ui import print_date_header
 
@@ -217,7 +207,7 @@ class WebexRunner(BaseRunner):
             self._run_room_search(
                 room_search_mode,
                 room_search_value,
-                local_tz,
+                detect_system_zone() or UTC,
                 apply_date_filter,
                 include_meetings,
             )
@@ -231,6 +221,9 @@ class WebexRunner(BaseRunner):
 
         date_str = self.config.target_date.strftime("%Y-%m-%d")
         store = ActivityStore()
+        # Days are cut in one pinned, named zone, never the laptop's current offset.
+        local_tz = resolve_day_zone(store)
+        logger.info("Day zone is %s", local_tz)
         conversations: list[Conversation]
         meetings: list[Meeting] = []
 
