@@ -258,17 +258,15 @@ class WebexRunner(BaseRunner):
             )
 
             if include_meetings and self.config.target_date:
-                if store.has_webex_meetings(date_str):
-                    # Webex ages meetings and transcripts out of its API, so stored
-                    # ones are never fetched again (or replaced).
-                    meetings = store.load_webex_meetings(date_str)
-                else:
-                    meetings = self._fetch_meetings(local_tz)
+                # Webex ages meetings and transcripts out of its API, so stored
+                # meetings are never replaced; only meetings not stored yet are
+                # added (a mid-day fetch misses the later ones).
+                fetched_meetings = self._fetch_meetings(local_tz)
+                store.add_missing_webex_meetings(date_str, fetched_meetings)
+                meetings = store.load_webex_meetings(date_str)
 
             # Persist to cache
             store.store_webex_conversations(date_str, conversations)
-            if meetings and not store.has_webex_meetings(date_str):
-                store.store_webex_meetings(date_str, meetings)
 
         # Display results (same whether from cache or API)
         display_conversations(

@@ -1,11 +1,13 @@
 """A date is served from cache only once its fetch is final."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from summarizer.common.models import Meeting, User
 from summarizer.common.persistence import ActivityStore
 from tests.test_runner_merge import _as_conversation, _msg, _run
 
@@ -61,8 +63,10 @@ def test_force_refresh_ignores_a_final_fetch(store: ActivityStore) -> None:  # n
     assert activity.call_count == 1
 
 
-def test_refetch_does_not_refetch_stored_meetings(store: ActivityStore) -> None:  # noqa: F811
-    """Stored meetings (which Webex ages out) are never fetched again."""
+def test_refetch_keeps_stored_meetings_and_adds_new_ones(
+    store: ActivityStore,
+) -> None:
+    """Stored meetings (which Webex ages out) stay; later ones are added."""
     _seed(store, "2026-09-08T18:00:00+00:00")
     store._conn.execute("INSERT INTO users (id, display_name) VALUES ('h', 'Host')")
     store._conn.execute(
@@ -73,7 +77,15 @@ def test_refetch_does_not_refetch_stored_meetings(store: ActivityStore) -> None:
         (DAY,),
     )
     store._conn.commit()
-    meetings = MagicMock(return_value=[])
+    later = Meeting(
+        id="late",
+        title="Afternoon sync",
+        start_time=datetime(2026, 9, 8, 20, 0, tzinfo=UTC),
+        end_time=datetime(2026, 9, 8, 20, 30, tzinfo=UTC),
+        duration_seconds=1800,
+        host=User(id="h", display_name="Host"),
+    )
+    meetings = MagicMock(return_value=[later])
     _run(store, [], include_meetings=True, meetings=meetings)
-    assert meetings.call_count == 0
-    assert store.has_webex_meetings(DAY) is True
+    assert meetings.call_count == 1
+    assert {m.id for m in store.load_webex_meetings(DAY)} == {"mt", "late"}

@@ -509,15 +509,38 @@ class ActivityStore:
     # Store: Webex meetings
     # ------------------------------------------------------------------
 
-    def store_webex_meetings(self, date: str, meetings: list[Meeting]) -> None:
-        """Store Webex meetings for a date. Replaces existing meeting data."""
+    def add_missing_webex_meetings(self, date: str, meetings: list[Meeting]) -> int:
+        """Store only the meetings not yet stored for a date; return how many.
+
+        Webex ages transcripts and summaries out of its API, so a meeting that
+        is already stored is left exactly as it is.
+        """
+        stored = {
+            r["id"]
+            for r in self._conn.execute(
+                "SELECT id FROM meetings WHERE date = ?", (date,)
+            ).fetchall()
+        }
+        fresh = [m for m in meetings if f"{date}/{m.id}" not in stored]
+        if fresh:
+            self.store_webex_meetings(date, fresh, replace=False)
+        return len(fresh)
+
+    def store_webex_meetings(
+        self, date: str, meetings: list[Meeting], replace: bool = True
+    ) -> None:
+        """Store Webex meetings for a date.
+
+        With ``replace`` (the default) existing meeting data for the date is
+        cleared first; without it the given meetings are added to what is stored.
+        """
         now = datetime.now(UTC).isoformat()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN")
 
-            # Clear existing meetings for this date
-            self._clear_meeting_data(cur, date)
+            if replace:
+                self._clear_meeting_data(cur, date)
 
             # Defense-in-depth: skip any meeting whose actual start date does
             # not match the sync's target date. The upstream Webex meetings

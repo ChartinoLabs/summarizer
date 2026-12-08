@@ -475,8 +475,10 @@ class TestRunnerMeetingIntegration(unittest.TestCase):
             patch.object(runner, "_fetch_meetings") as mock_fetch,
             patch("summarizer.webex.runner.display_conversations"),
             patch("summarizer.webex.runner.display_conversations_summary"),
-            patch("summarizer.webex.runner.ActivityStore"),
+            patch("summarizer.webex.runner.ActivityStore") as mock_store_cls,
         ):
+            # No pinned day zone yet, as in a fresh database.
+            mock_store_cls.return_value.get_meta.return_value = None
             runner.run(include_meetings=False, force_refresh=True)
             mock_fetch.assert_not_called()
 
