@@ -190,3 +190,47 @@ def test_dates_refetch_marks_final_dates_unfinished(store: ActivityStore) -> Non
     )
 
     assert dates == ["2026-09-02"]
+
+
+class _ServerError(Exception):
+    """Stands in for webexpythonsdk's ApiError, which carries a status code."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"[{status_code}] error")
+        self.status_code = status_code
+
+
+def test_transient_server_error_is_retried_then_succeeds() -> None:
+    """A 502 on the first try does not fail the date."""
+    attempts = {"n": 0}
+
+    def fetch(date: str) -> None:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise _ServerError(502)
+
+    report = run_update(["2026-09-01"], fetch, retry_delay=0)
+
+    assert attempts["n"] == 3
+    assert report.done == ["2026-09-01"]
+    assert report.failed == {}
+
+
+def test_server_error_that_persists_is_reported_after_three_attempts() -> None:
+    """After the last attempt the date is reported as failed."""
+    fetch = MagicMock(side_effect=_ServerError(503))
+
+    report = run_update(["2026-09-01"], fetch, retry_delay=0)
+
+    assert fetch.call_count == 3
+    assert "503" in report.failed["2026-09-01"]
+
+
+def test_client_error_is_not_retried() -> None:
+    """A 401 or 404 will not get better, so it fails at once."""
+    fetch = MagicMock(side_effect=_ServerError(401))
+
+    report = run_update(["2026-09-01"], fetch, retry_delay=0)
+
+    assert fetch.call_count == 1
+    assert "2026-09-01" in report.failed

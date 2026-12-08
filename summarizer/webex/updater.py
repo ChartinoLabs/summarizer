@@ -8,6 +8,7 @@ the database holds every message the API returns for those days.
 from __future__ import annotations
 
 import sys
+import time
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -45,6 +46,33 @@ def quiet_console() -> Iterator[None]:
     finally:
         for module in patched:
             module.console = original
+
+
+_TRANSIENT_STATUS = {500, 502, 503, 504}
+ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 5.0
+
+
+def is_transient(exc: Exception) -> bool:
+    """True for a Webex server error (5xx) or a dropped connection."""
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        return status in _TRANSIENT_STATUS
+    return isinstance(exc, ConnectionError | TimeoutError)
+
+
+def with_retries[T](
+    action: Callable[[], T], retry_delay: float = RETRY_DELAY_SECONDS
+) -> T:
+    """Run ``action``, trying again after a transient error (up to 3 attempts)."""
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            return action()
+        except Exception as exc:
+            if attempt == ATTEMPTS or not is_transient(exc):
+                raise
+            time.sleep(retry_delay * attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 @dataclass
@@ -113,8 +141,11 @@ def run_update(
     *,
     stop_on_error: bool = False,
     dry_run: bool = False,
+    retry_delay: float = RETRY_DELAY_SECONDS,
 ) -> UpdateReport:
     """Fetch each date with ``fetch_day``; a failed date is reported, not fatal.
+
+    A transient Webex error (5xx, dropped connection) is retried up to 3 times.
 
     With ``dry_run`` nothing is fetched and the report only lists the plan.
     """
@@ -123,7 +154,7 @@ def run_update(
         return report
     for date in dates:
         try:
-            fetch_day(date)
+            with_retries(lambda d=date: fetch_day(d), retry_delay)
         except Exception as exc:
             report.failed[date] = str(exc)
             if stop_on_error:

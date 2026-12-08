@@ -5,12 +5,13 @@ from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 import typer
 from dotenv import load_dotenv
 
 from summarizer.common.logging import setup_logging
-from summarizer.common.models import ChangeType
+from summarizer.common.models import ChangeType, Message
 from summarizer.common.persistence import DB_PATH, ActivityStore
 from summarizer.github.config import GithubConfig
 from summarizer.github.runner import GithubRunner
@@ -732,6 +733,22 @@ def _day_runner(
     return WebexRunner(config)
 
 
+def _api_messages(
+    date: str,
+    zone: ZoneInfo,
+    user_email: str | None,
+    webex_token: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> list[Message]:
+    """Fetch every message the API returns for one day, writing nothing."""
+    runner = _day_runner(
+        date, user_email or "", webex_token, client_id, client_secret, False
+    )
+    runner.connect()
+    return runner.get_activity(runner.config.target_date, zone, True)
+
+
 @webex_app.command("update")
 def webex_update(
     since: Annotated[
@@ -874,7 +891,7 @@ def webex_verify(
     from datetime import date as date_cls
 
     from summarizer.common.dayzone import resolve_day_zone
-    from summarizer.webex.updater import quiet_console, verify_day
+    from summarizer.webex.updater import quiet_console, verify_day, with_retries
 
     store = ActivityStore(db_path=db_path)
     try:
@@ -888,17 +905,10 @@ def webex_verify(
             while day <= last:
                 iso = day.isoformat()
                 try:
-                    runner = _day_runner(
-                        iso,
-                        user_email or "",
-                        webex_token,
-                        client_id,
-                        client_secret,
-                        False,
-                    )
-                    runner.connect()
-                    api_messages = runner.get_activity(
-                        runner.config.target_date, zone, True
+                    api_messages = with_retries(
+                        lambda d=iso: _api_messages(
+                            d, zone, user_email, webex_token, client_id, client_secret
+                        )
                     )
                     diff = verify_day(store, zone, iso, api_messages)
                 except Exception as exc:
