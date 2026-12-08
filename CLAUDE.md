@@ -64,6 +64,16 @@ uv run summarizer --no-github --target-date=2024-06-01
 uv run summarizer --no-webex --target-date=2024-06-01
 ```
 
+#### Keeping the database complete
+
+```bash
+uv run summarizer webex update --dry-run   # plan only; write nothing
+uv run summarizer webex update             # fill gaps, re-fetch unfinished days
+uv run summarizer webex verify --since YYYY-MM-DD
+```
+
+Days are cut in one named zone (`SUMMARIZER_DAY_TIMEZONE`, then `meta.day_timezone`, then the system zone). A fetch is final only 6 hours after the day ended in that zone (`summarizer/common/dayzone.py`). Chat fetches are merged into the stored day and never shrink it; stored meetings are never replaced.
+
 #### OAuth Management Commands
 ```bash
 # Authenticate with Webex OAuth

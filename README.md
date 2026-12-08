@@ -188,6 +188,29 @@ When processing a date range, the summarizer handles each date independently. If
 
 All API results are automatically cached in a local SQLite database. Re-running for a date that has already been fetched will load from the cache instead of making live API calls.
 
+A date is served from the cache only once its fetch is **final**: it happened at least 6 hours after the day ended, in the *day zone*. A date fetched earlier (for example mid-afternoon) is fetched again on the next run.
+
+The day zone is one named zone, chosen in this order: `SUMMARIZER_DAY_TIMEZONE`, the zone remembered in the database (`meta.day_timezone`), your system's named zone (remembered on first use), then UTC for that run. Days are cut at local midnight in that zone, so a 23 or 25 hour day around a clock change is cut correctly and travelling does not move your days.
+
+A fetch is **merged** into the stored day, never substituted for it: a message the API no longer returns stays in the database, and the day's conversations are grouped again from everything stored. Stored meetings, transcripts and participants are never replaced; only meetings not stored yet are added.
+
+### Keeping the Database Complete
+
+```bash
+# List what would change (re-dated messages, dates to fetch); write nothing
+uv run summarizer webex update --dry-run
+
+# Re-date messages cut in another zone, then fetch every gap and unfinished day
+uv run summarizer webex update --day-timezone America/New_York
+
+# Compare the API with the database for a window (default: last 14 days)
+uv run summarizer webex verify --since 2026-12-01
+```
+
+`update` covers every date from the first synced one (or `--since`) to today whose fetch is missing or not final, oldest first. A failed date is reported and the others continue; transient 5xx errors are retried three times. `verify` writes nothing and exits with code 1 when a day has messages the database lacks (`missing`) or holds under another date (`misdated`).
+
+Webex ages old data out of its API, so a message the API no longer returns and the database never stored cannot be recovered.
+
 To bypass the cache and re-fetch from the live APIs (e.g., after adding full transcript support):
 
 ```bash
