@@ -222,6 +222,13 @@ class WebexClient:
         cached = getattr(self, "_rooms_cache", None)
         if cached is not None and now - cached[0] < self._ROOMS_MAX_AGE_SECONDS:
             return cached[1]
+        rooms = with_retries(self._list_rooms)
+        self._rooms_cache = (now, rooms)
+        logger.info("Listed %d rooms", len(rooms))
+        return rooms
+
+    def _list_rooms(self) -> list[Room]:
+        """Page through every room once; a retry starts the listing again."""
         seen_room_ids: set[str] = set()
         rooms: list[Room] = []
         listing = self._client.rooms.list(
@@ -241,8 +248,6 @@ class WebexClient:
                     continue
                 seen_room_ids.add(room.id)
                 rooms.append(room)
-        self._rooms_cache = (now, rooms)
-        logger.info("Listed %d rooms", len(rooms))
         return rooms
 
     def rooms_active_since(self, day_start: datetime) -> list[Room]:

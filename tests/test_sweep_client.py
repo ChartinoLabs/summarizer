@@ -1,10 +1,12 @@
 """Reading rooms once per run, and a room once for a whole window of days."""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
+import pytest
 import requests
 from webexpythonsdk import WebexAPI
 
@@ -163,3 +165,30 @@ def test_sweep_passes_the_window_end_as_the_before_bound() -> None:
     client.sweep_messages(rooms, START, END, NY, retry_delay=0)
 
     assert api.messages.list.call_args.kwargs["before"] == "2026-09-10T04:00:00.000Z"
+
+
+def test_room_listing_retries_a_server_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One 502 while paging the room list must not abort the whole update."""
+    monkeypatch.setattr("summarizer.webex.retry.time.sleep", lambda _s: None)
+    rooms = [_room("a", datetime(2026, 9, 8, tzinfo=UTC))]
+    client, api = _client(rooms, {})
+    error = RuntimeError("[502] Bad Gateway")
+    error.status_code = 502  # type: ignore[attr-defined]
+    attempts = iter([error, None])
+
+    def listing(**_kw: object) -> Iterator:
+        failure = next(attempts)
+        if failure is not None:
+
+            def broken() -> Iterator:
+                raise failure
+                yield  # pragma: no cover
+
+            return broken()
+        return iter(rooms)
+
+    api.rooms.list.side_effect = listing
+
+    assert [r.id for r in client.rooms_active_since(START)] == ["a"]
