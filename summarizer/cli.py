@@ -933,6 +933,9 @@ def _run_update(
     def group_fn(messages: list[Message]) -> list:
         return runner._group_conversations(messages, window, user_id)
 
+    typer.echo(
+        "Checking stored days for unlinked messages (minutes on a big database)..."
+    )
     repaired = store.regroup_unlinked(group_fn)
     if repaired:
         typer.echo(f"Regrouped {len(repaired)} dates that held unlinked messages")
