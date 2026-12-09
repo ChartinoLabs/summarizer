@@ -323,9 +323,17 @@ class ActivityStore:
         name stored earlier, since one failed lookup would otherwise rename a
         person on every stored day.
         """
-        verb = "OR IGNORE" if user.display_name == DELETED_USER_NAME else "OR REPLACE"
+        # An upsert updates the row in place. REPLACE would delete and re-insert
+        # it, and with foreign keys on, deleting a user searches every message
+        # for its sender: a scan of the whole table for each user stored.
+        conflict = (
+            "DO NOTHING"
+            if user.display_name == DELETED_USER_NAME
+            else "DO UPDATE SET display_name = excluded.display_name"
+        )
         self._conn.execute(
-            f"INSERT {verb} INTO users (id, display_name) VALUES (?, ?)",  # noqa: S608
+            "INSERT INTO users (id, display_name) VALUES (?, ?) "  # noqa: S608
+            f"ON CONFLICT(id) {conflict}",
             (user.id, user.display_name),
         )
 
@@ -509,8 +517,9 @@ class ActivityStore:
             touched_conversations.update(r[0] for r in rows)
             cur.execute(
                 f"""DELETE FROM conversation_messages WHERE message_id IN ({marks})
-                    AND conversation_id IN
-                        (SELECT id FROM conversations WHERE date <> ?)""",  # noqa: S608
+                    AND EXISTS (SELECT 1 FROM conversations c
+                        WHERE c.id = conversation_messages.conversation_id
+                        AND c.date <> ?)""",  # noqa: S608
                 (*chunk, date),
             )
         for convo_id in touched_conversations:
@@ -614,11 +623,16 @@ class ActivityStore:
         return result
 
     def dates_with_unlinked_messages(self) -> list[str]:
-        """Return the dates holding a message that no conversation of its date shows."""
+        """Return the dates holding a message that no conversation of its date shows.
+
+        The index is named because, left to choose, SQLite compares each message
+        with every conversation of its day: hours on a live database.
+        """
         rows = self._conn.execute(
             """SELECT DISTINCT m.date FROM messages m
                WHERE NOT EXISTS (
                    SELECT 1 FROM conversation_messages cm
+                       INDEXED BY idx_conv_messages_message
                    JOIN conversations c ON c.id = cm.conversation_id
                    WHERE cm.message_id = m.id AND c.date = m.date)
                ORDER BY m.date"""
