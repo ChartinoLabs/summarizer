@@ -947,18 +947,22 @@ def _run_update(
             f"Moved {result['moved']} messages ({result['dates_touched']} dates)"
         )
 
+    failed_meetings = 0
     try:
         with quiet_console():
             marked, failed_windows = _sweep_all(
                 store, zone, windows, runner, group_fn, stop_on_error
             )
             if meetings and marked:
-                _add_meetings(store, runner, zone, marked, with_retries)
+                failed_meetings = _add_meetings(
+                    store, runner, zone, marked, with_retries
+                )
     except KeyboardInterrupt:
         typer.echo("\nInterrupted. Finished windows are saved; run update again.")
         raise typer.Exit(130) from None
     if failed_windows:
         typer.echo(f"{failed_windows} windows had failed rooms", err=True)
+    if failed_windows or failed_meetings:
         raise typer.Exit(1)
 
 
@@ -981,7 +985,14 @@ def _sweep_all(
             f"({len(win.planned)} dates)...",
             nl=False,
         )
-        report = sweep_window(store, runner.client, zone, win, group_fn)
+        try:
+            report = sweep_window(store, runner.client, zone, win, group_fn)
+        except Exception as exc:
+            failed_windows += 1
+            typer.echo(f" FAILED: {exc}; dates left unfinished", err=True)
+            if stop_on_error:
+                break
+            continue
         marked.extend(report.marked)
         if not report.failed_rooms:
             typer.echo(f" {report.messages} messages in {report.rooms_read} rooms")
@@ -1004,8 +1015,11 @@ def _add_meetings(
     zone: ZoneInfo,
     dates: list[str],
     with_retries: object,
-) -> None:
-    """Add meetings not stored yet for each fetched date; a failure is only noted."""
+) -> int:
+    """Add meetings not stored yet for each fetched date.
+
+    A failure is reported and counted, and the chats already saved stay saved.
+    """
     failed: list[str] = []
     for date in sorted(dates):
         try:
@@ -1021,6 +1035,7 @@ def _add_meetings(
         typer.echo(f"Meetings could not be fetched for {len(failed)} dates", err=True)
         for line in failed[:3]:
             typer.echo(f"    {line}", err=True)
+    return len(failed)
 
 
 @webex_app.command("verify")

@@ -313,6 +313,50 @@ def test_a_failed_room_exits_1_and_leaves_the_dates_unfinished(
     assert flagged["needs_refetch"] == 1
 
 
+def test_a_failed_room_listing_exits_1_and_leaves_the_dates_unfinished(
+    tmp_path: Path,
+) -> None:
+    """A listing that keeps failing is a failed window, not a crash."""
+    db = tmp_path / "l.db"
+    _late_message_db(db)
+    runner = _fake_runner()
+    runner.client.rooms_active_since.side_effect = RuntimeError("502 listing")
+
+    with patch("summarizer.cli.WebexRunner", return_value=runner):
+        result = CliRunner().invoke(
+            app, ["webex", "update", "--db-path", str(db), *UPDATE_ARGS]
+        )
+
+    assert result.exit_code == 1
+    assert "502 listing" in result.output
+    assert "Traceback" not in result.output
+    flagged = (
+        ActivityStore(db_path=db)
+        ._conn.execute("SELECT needs_refetch FROM fetch_log WHERE date = '2026-09-09'")
+        .fetchone()
+    )
+    assert flagged["needs_refetch"] == 1
+
+
+def test_failed_meetings_make_the_update_exit_1(tmp_path: Path) -> None:
+    """Chats are saved, but a day whose meetings failed must not look clean."""
+    db = tmp_path / "m.db"
+    _late_message_db(db)
+    runner = _fake_runner()
+    runner.client.get_meetings_with_details.side_effect = RuntimeError("meetings down")
+
+    with (
+        patch("summarizer.cli.WebexRunner", return_value=runner),
+        patch("summarizer.webex.retry.time.sleep", lambda _s: None),
+    ):
+        result = CliRunner().invoke(
+            app, ["webex", "update", "--db-path", str(db), *UPDATE_ARGS]
+        )
+
+    assert result.exit_code == 1
+    assert "Meetings could not be fetched" in result.output
+
+
 def test_nothing_to_do_never_connects(tmp_path: Path) -> None:
     """A database that is already complete is not even connected to Webex."""
     db = tmp_path / "n.db"
