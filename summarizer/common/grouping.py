@@ -8,9 +8,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from webexpythonsdk import WebexAPI
 
-from summarizer.common.models import Conversation, Message, SpaceType
+from summarizer.common.models import Conversation, Message, SpaceType, User
 
 logger = logging.getLogger(__name__)
+
+# Who the other person in a DM room is, by room id. Regrouping stored days asks
+# for the same room once per day, and each ask is a Webex request.
+_dm_partner_cache: dict[str, User] = {}
 
 
 def slugify(value: str) -> str:
@@ -77,14 +81,18 @@ def build_dm_conversation(
 
     # If we don't have the other participant from messages, try to get it from room
     # memberships
+    space_id = convo_msgs[0].space_id
+    if other_participant is None:
+        other_participant = _dm_partner_cache.get(space_id)
     if other_participant is None and client is not None:
         try:
-            memberships = client.memberships.list(roomId=convo_msgs[0].space_id)
+            memberships = client.memberships.list(roomId=space_id)
             for membership in memberships:
                 if membership.personId != user_id:
                     from summarizer.webex.client import safe_get_person
 
                     other_participant = safe_get_person(client, membership.personId)
+                    _dm_partner_cache[space_id] = other_participant
                     break
         except Exception as e:
             logger.warning(

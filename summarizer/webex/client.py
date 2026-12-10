@@ -1,19 +1,31 @@
 """Webex API interaction functions."""
 
 import logging
+import re
+import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 
+import requests
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from webexpythonsdk import WebexAPI
 from webexpythonsdk.exceptions import ApiError
 from webexpythonsdk.models.immutable import Message as SDKMessage, Person, Room
 
 from summarizer.common.console_ui import console
-from summarizer.common.models import Message, SpaceType, User
+from summarizer.common.models import (
+    Meeting,
+    MeetingSummary,
+    Message,
+    SpaceType,
+    Thread,
+    TranscriptSnippet,
+    User,
+)
 from summarizer.webex.config import WebexConfig
+from summarizer.webex.retry import RETRY_DELAY_SECONDS, with_retries
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +89,15 @@ def safe_get_person(
         else:
             # Re-raise other API errors
             raise
+
+
+@dataclass
+class SweepResult:
+    """Messages read from many rooms over a window, and the rooms that failed."""
+
+    messages: list[Message]
+    failed_rooms: dict[str, str]
+    rooms_read: int
 
 
 @dataclass
@@ -189,65 +210,157 @@ class WebexClient:
                     ) from e
         return sdk_person_to_user(self._me)
 
-    def get_rooms_active_since_date(self, date: datetime) -> list[Room]:
-        """Get all rooms that have had activity since the given date."""
-        active_rooms: list[Room] = []
-        seen_room_ids: set[str] = set()  # Track seen room IDs
-        rooms = self._client.rooms.list(
+    _ROOMS_MAX_AGE_SECONDS = 1800
+
+    def get_all_rooms(self) -> list[Room]:
+        """Return every room once, reading the listing at most every 30 minutes.
+
+        A long update asks for the rooms many times; Webex has thousands of them
+        to page through, so the listing is kept for the life of this client.
+        """
+        now = time.monotonic()
+        cached = getattr(self, "_rooms_cache", None)
+        if cached is not None and now - cached[0] < self._ROOMS_MAX_AGE_SECONDS:
+            return cached[1]
+        rooms = with_retries(self._list_rooms)
+        self._rooms_cache = (now, rooms)
+        logger.info("Listed %d rooms", len(rooms))
+        return rooms
+
+    def _list_rooms(self) -> list[Room]:
+        """Page through every room once; a retry starts the listing again."""
+        seen_room_ids: set[str] = set()
+        rooms: list[Room] = []
+        listing = self._client.rooms.list(
             max=self.config.room_chunk_size, sortBy="lastactivity"
         )
         with Progress(
             SpinnerColumn(),
-            TextColumn("[bold blue]Scanning rooms for activity..."),
+            TextColumn("[bold blue]Listing rooms..."),
             TextColumn("[green]Processed: {task.completed}"),
             BarColumn(),
             console=console,
         ) as progress:
-            task = progress.add_task("Scanning rooms for activity...", total=None)
-            for room in rooms:
-                logger.debug("Processing room: id=%s, title=%s", room.id, room.title)
+            task = progress.add_task("Listing rooms...", total=None)
+            for room in listing:
+                progress.update(task, advance=1)
                 if room.id in seen_room_ids:
-                    logger.debug(
-                        "Room %s (ID %s) already processed, skipping...",
-                        room.title,
-                        room.id,
-                    )
-                    progress.update(task, advance=1)
                     continue
                 seen_room_ids.add(room.id)
-                if room.lastActivity is None:
-                    progress.update(task, advance=1)
-                    logger.debug(
-                        "Room %s (ID %s) has no last activity date, skipping...",
-                        room.title,
-                        room.id,
-                    )
-                    continue
-                if room.lastActivity.date() >= date.date():
-                    logger.debug(
-                        "Room %s (ID %s) has last activity at %s, which is on or "
-                        "after date %s, adding to list...",
-                        room.title,
-                        room.id,
-                        room.lastActivity,
-                        date,
-                    )
-                    active_rooms.append(room)
-                else:
-                    # Still count the room as processed
-                    progress.update(task, advance=1)
-                    logger.debug(
-                        "Room %s (ID %s) has last activity at %s, which is before "
-                        "date %s, skipping...",
-                        room.title,
-                        room.id,
-                        room.lastActivity,
-                        date,
-                    )
-                    break
-                progress.update(task, advance=1)
+                rooms.append(room)
+        return rooms
+
+    def rooms_active_since(self, day_start: datetime) -> list[Room]:
+        """Return every room with activity at or after the aware ``day_start``.
+
+        The whole room list is scanned: stopping at the first old room assumes the
+        listing is strictly ordered, and one out-of-order room would hide every
+        active room after it. ``lastActivity`` is compared as an instant.
+        """
+        active_rooms: list[Room] = []
+        for room in self.get_all_rooms():
+            last_activity = room.lastActivity
+            if last_activity is None:
+                logger.debug("Room %s has no last activity, skipping", room.id)
+                continue
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=UTC)
+            if last_activity >= day_start:
+                active_rooms.append(room)
         logger.info("Total active rooms found: %d", len(active_rooms))
         return active_rooms
+
+    def get_rooms_active_since_date(
+        self, date: datetime, day_start: datetime | None = None
+    ) -> list[Room]:
+        """Get every room with activity at or after the start of the target day.
+
+        Args:
+            date: The target date (only its calendar day is used).
+            day_start: Aware start of the target day. Defaults to UTC midnight.
+
+        Returns:
+            Rooms whose last activity is at or after ``day_start``, each once.
+        """
+        if day_start is None:
+            day_start = datetime(date.year, date.month, date.day, tzinfo=UTC)
+        return self.rooms_active_since(day_start)
+
+    def get_room_messages_between(
+        self, room: Room, start: datetime, end: datetime, local_tz: tzinfo
+    ) -> list[Message]:
+        """Return a room's messages created from ``start`` up to ``end`` (exclusive).
+
+        Paging starts at ``end`` and stops at the first message older than
+        ``start``, so a room is read once for a whole window of days.
+        """
+        before_iso = end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        found: list[Message] = []
+        for sdk_message in self._client.messages.list(
+            roomId=room.id, before=before_iso
+        ):
+            if sdk_message.created is None:
+                logger.warning(
+                    "Message %s has no creation date, skipping", sdk_message.id
+                )
+                continue
+            created = datetime.strptime(
+                str(sdk_message.created), "%Y-%m-%dT%H:%M:%S.%fZ"
+            ).replace(tzinfo=UTC)
+            if created >= end:
+                continue
+            if created < start:
+                break
+            found.append(create_message(sdk_message, self._client, room, local_tz))
+        return found
+
+    def sweep_messages(
+        self,
+        rooms: list[Room],
+        start: datetime,
+        end: datetime,
+        local_tz: tzinfo,
+        retry_delay: float = RETRY_DELAY_SECONDS,
+        workers: int = 10,
+    ) -> SweepResult:
+        """Read every room once over ``start`` to ``end`` (a window of days).
+
+        A room that fails (after retrying transient errors) is reported in
+        ``failed_rooms`` and the other rooms' messages are still returned.
+        """
+        messages: dict[str, Message] = {}
+        failed: dict[str, str] = {}
+
+        def read(room: Room) -> list[Message]:
+            return with_retries(
+                lambda: self.get_room_messages_between(room, start, end, local_tz),
+                retry_delay,
+            )
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold blue]Reading rooms..."),
+            TextColumn("[green]{task.completed}/{task.total}"),
+            BarColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Reading rooms...", total=len(rooms))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(read, room): room for room in rooms}
+                for future in as_completed(futures):
+                    room = futures[future]
+                    progress.update(task, advance=1)
+                    try:
+                        for msg in future.result():
+                            messages.setdefault(msg.id, msg)
+                    except Exception as exc:
+                        logger.warning("Room %s failed: %s", room.id, exc)
+                        failed[room.id] = str(exc)
+        return SweepResult(
+            messages=sorted(messages.values(), key=lambda m: m.timestamp),
+            failed_rooms=failed,
+            rooms_read=len(rooms),
+        )
 
     def get_messages_for_rooms(
         self,
@@ -259,6 +372,20 @@ class WebexClient:
         """Get all messages for the given rooms and date."""
         messages: list[Message] = []
         seen_message_ids: set[str] = set()  # Track seen message IDs
+
+        # Compute the end-of-day boundary once for all rooms. Using before= tells
+        # the Webex API to start pagination at the end of the target day rather than
+        # at "now", eliminating months of backward pagination per room.
+        # Pattern mirrors get_meetings_for_date() in this same file.
+        day_start = datetime(date.year, date.month, date.day, tzinfo=local_tz)
+        before_iso = (
+            (day_start + timedelta(days=1))
+            .astimezone(UTC)
+            .strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z"
+            )  # Webex requires milliseconds in before=
+        )
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[bold blue]Fetching messages from active rooms..."),
@@ -280,6 +407,7 @@ class WebexClient:
                         room,
                         local_tz,
                         all_messages_flag,
+                        before_iso,
                     ): room
                     for room in rooms
                 }
@@ -447,7 +575,8 @@ class WebexClient:
         all_messages_flag: bool = False,
     ) -> list[Message]:
         """Get all activity for the specified date as a list of Message objects."""
-        active_rooms = self.get_rooms_active_since_date(date)
+        day_start = datetime(date.year, date.month, date.day, tzinfo=local_tz)
+        active_rooms = self.get_rooms_active_since_date(date, day_start)
         logger.info(
             "A total of %d active rooms were found on date %s", len(active_rooms), date
         )
@@ -457,6 +586,404 @@ class WebexClient:
         logger.info("A total of %d messages were found on date %s", len(messages), date)
         messages.sort(key=lambda x: x.timestamp)
         return messages
+
+    # =========================================
+    # Meeting / Transcript / Summary methods
+    # =========================================
+
+    _WEBEX_API_BASE = "https://webexapis.com/v1"
+
+    def _webex_api_get(
+        self,
+        endpoint: str,
+        params: dict[str, str] | None = None,
+    ) -> dict | list | None:
+        """Authenticated GET to the Webex REST API.
+
+        Returns the parsed JSON body on success, or None on 401/403/404.
+
+        Args:
+            endpoint: API path relative to base URL (e.g. "/meetingTranscripts")
+            params: Optional query parameters
+
+        Returns:
+            Parsed JSON response or None on expected error codes
+        """
+        token = self.config.get_access_token()
+        if not token:
+            logger.warning("No access token available for REST call to %s", endpoint)
+            return None
+
+        url = f"{self._WEBEX_API_BASE}{endpoint}"
+        headers = {"Authorization": f"Bearer {token}"}
+
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=30)
+            resp.raise_for_status()
+            return resp.json()
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status in (401, 403, 404):
+                logger.debug(
+                    "REST %s returned %s for %s — returning None",
+                    endpoint,
+                    status,
+                    params,
+                )
+                return None
+            logger.warning("REST %s failed (%s): %s", endpoint, status, exc)
+            return None
+        except requests.exceptions.RequestException as exc:
+            logger.warning("REST request to %s failed: %s", endpoint, exc)
+            return None
+
+    def _webex_api_get_text(
+        self,
+        endpoint: str,
+        params: dict[str, str] | None = None,
+    ) -> str | None:
+        """Authenticated GET returning raw text (e.g. VTT transcript downloads).
+
+        Args:
+            endpoint: API path relative to base URL
+            params: Optional query parameters
+
+        Returns:
+            Response body as text, or None on error
+        """
+        token = self.config.get_access_token()
+        if not token:
+            logger.warning("No access token available for text GET %s", endpoint)
+            return None
+
+        url = f"{self._WEBEX_API_BASE}{endpoint}"
+        headers = {"Authorization": f"Bearer {token}"}
+
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=60)
+            resp.raise_for_status()
+            return resp.text
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status in (401, 403, 404):
+                logger.debug(
+                    "Text GET %s returned %s — returning None", endpoint, status
+                )
+                return None
+            logger.warning("Text GET %s failed (%s): %s", endpoint, status, exc)
+            return None
+        except requests.exceptions.RequestException as exc:
+            logger.warning("Text GET request to %s failed: %s", endpoint, exc)
+            return None
+
+    def get_meetings_for_date(self, date: datetime, local_tz: tzinfo) -> list[Meeting]:
+        """Fetch meetings from the Webex Meetings API for the target date.
+
+        Uses the SDK ``meetings.list()`` method to retrieve scheduled meetings
+        that fall within the target date (in local timezone).
+
+        Args:
+            date: Target date to query
+            local_tz: User's local timezone for date boundary calculation
+
+        Returns:
+            List of Meeting dataclasses (metadata only, no transcripts/summaries)
+        """
+        # Build date boundaries in local tz, then convert to UTC ISO strings
+        day_start = datetime(date.year, date.month, date.day, tzinfo=local_tz)
+        day_end = day_start + timedelta(days=1)
+        from_str = day_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        to_str = day_end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # NOTE: Webex's `/v1/meetings?meetingType=meeting` endpoint silently
+        # ignores the `from`/`to` query params (documented behavior — those are
+        # only honored for meetingType=scheduledMeeting). Empirically the
+        # endpoint still needs them present to return any past-meeting window
+        # at all; without them the response is empty. We therefore still send
+        # them, but filter client-side by actual start_time to scope to the
+        # target local day.
+        meetings: list[Meeting] = []
+        skipped_out_of_window = 0
+        try:
+            sdk_meetings = self._client.meetings.list(
+                meetingType="meeting", **{"from": from_str, "to": to_str}
+            )
+            for m in sdk_meetings:
+                start_dt = datetime.fromisoformat(m.start).astimezone(local_tz)
+                # Drop meetings that don't actually start within the target day
+                if not (day_start <= start_dt < day_end):
+                    skipped_out_of_window += 1
+                    logger.debug(
+                        "Skipping meeting '%s' (id=%s) — start %s outside "
+                        "target window %s to %s",
+                        getattr(m, "title", "(Untitled)"),
+                        getattr(m, "id", ""),
+                        start_dt.isoformat(),
+                        day_start.isoformat(),
+                        day_end.isoformat(),
+                    )
+                    continue
+                end_dt = datetime.fromisoformat(m.end).astimezone(local_tz)
+                duration = int((end_dt - start_dt).total_seconds())
+                host = User(
+                    id=getattr(m, "hostUserId", "") or "",
+                    display_name=getattr(m, "hostDisplayName", "") or "",
+                )
+                meetings.append(
+                    Meeting(
+                        id=m.id,
+                        title=m.title or "(Untitled Meeting)",
+                        start_time=start_dt,
+                        end_time=end_dt,
+                        duration_seconds=duration,
+                        host=host,
+                        meeting_series_id=getattr(m, "meetingSeriesId", None),
+                        site_url=getattr(m, "siteUrl", None),
+                    )
+                )
+        except ApiError as exc:
+            logger.warning("Failed to list meetings: %s", exc)
+        except Exception as exc:
+            logger.warning("Unexpected error listing meetings: %s", exc)
+
+        logger.info(
+            "Found %d meetings for %s (%d returned by API were outside window)",
+            len(meetings),
+            date.date(),
+            skipped_out_of_window,
+        )
+        return meetings
+
+    def get_meeting_transcripts_for_date(
+        self, date: datetime, local_tz: tzinfo
+    ) -> dict[str, str]:
+        """Get a mapping of meetingId → transcriptId for transcripts on the date.
+
+        Args:
+            date: Target date
+            local_tz: User's local timezone
+
+        Returns:
+            Dict mapping meeting ID to its transcript ID
+        """
+        day_start = datetime(date.year, date.month, date.day, tzinfo=local_tz)
+        day_end = day_start + timedelta(days=1)
+        from_str = day_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        to_str = day_end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        data = self._webex_api_get(
+            "/meetingTranscripts",
+            params={"meetingStartTimeFrom": from_str, "meetingStartTimeTo": to_str},
+        )
+        if not data or "items" not in data:
+            return {}
+
+        mapping: dict[str, str] = {}
+        for item in data["items"]:
+            meeting_id = item.get("meetingId")
+            transcript_id = item.get("id")
+            if meeting_id and transcript_id:
+                mapping[meeting_id] = transcript_id
+
+        logger.info("Found %d transcript(s) for %s", len(mapping), date.date())
+        return mapping
+
+    def get_transcript_snippets(self, transcript_id: str) -> list[TranscriptSnippet]:
+        """Fetch all speaker-attributed transcript snippets for a transcript.
+
+        Paginates through all pages to return the complete set of snippets.
+
+        Args:
+            transcript_id: The transcript ID to fetch snippets for
+
+        Returns:
+            List of TranscriptSnippet dataclasses
+        """
+        snippets: list[TranscriptSnippet] = []
+        endpoint = f"/meetingTranscripts/{transcript_id}/snippets"
+
+        while endpoint:
+            data = self._webex_api_get(endpoint)
+            if not data or "items" not in data:
+                break
+
+            for item in data["items"]:
+                speaker = User(
+                    id=item.get("personId", ""),
+                    display_name=item.get("personName", "Unknown Speaker"),
+                )
+                start_time = None
+                if item.get("startTime"):
+                    try:
+                        start_time = datetime.fromisoformat(item["startTime"])
+                    except (ValueError, TypeError):
+                        pass
+                snippets.append(
+                    TranscriptSnippet(
+                        speaker=speaker,
+                        text=item.get("text", ""),
+                        start_time=start_time,
+                    )
+                )
+
+            # Follow pagination link if present
+            next_url = data.get("next")
+            if next_url and isinstance(next_url, str):
+                # next_url is a full URL; strip the base to get the endpoint
+                if next_url.startswith(self._WEBEX_API_BASE):
+                    endpoint = next_url[len(self._WEBEX_API_BASE) :]
+                else:
+                    endpoint = next_url
+            else:
+                endpoint = None  # type: ignore[assignment]
+
+        return snippets
+
+    def download_transcript_vtt(self, transcript_id: str) -> str | None:
+        """Download the full WebVTT transcript for a meeting.
+
+        Args:
+            transcript_id: The transcript ID to download
+
+        Returns:
+            WebVTT content as a string, or None if unavailable
+        """
+        return self._webex_api_get_text(f"/meetingTranscripts/{transcript_id}/download")
+
+    def get_meeting_summary(self, meeting_id: str) -> MeetingSummary | None:
+        """Fetch the AI-generated summary for a specific meeting.
+
+        Args:
+            meeting_id: The meeting ID to fetch the summary for
+
+        Returns:
+            MeetingSummary dataclass or None if unavailable
+        """
+        data = self._webex_api_get(
+            "/meetingSummaries", params={"meetingId": meeting_id}
+        )
+        if not data or "items" not in data or not data["items"]:
+            return None
+
+        item = data["items"][0]
+        return MeetingSummary(
+            overview=item.get("overview", ""),
+            notes=item.get("notes", []),
+            action_items=item.get("actionItems", []),
+            raw_json=item,
+        )
+
+    def get_meeting_participants(self, meeting_id: str) -> list[User]:
+        """Fetch participants for a specific meeting.
+
+        Uses the ``GET /meetingParticipants`` endpoint to retrieve the list
+        of people who actually joined the meeting.
+
+        Args:
+            meeting_id: The meeting ID to fetch participants for
+
+        Returns:
+            List of User dataclasses for each participant
+        """
+        data = self._webex_api_get(
+            "/meetingParticipants", params={"meetingId": meeting_id}
+        )
+        if not data or "items" not in data:
+            return []
+
+        participants: list[User] = []
+        for item in data["items"]:
+            user_id = item.get("id", "") or ""
+            display_name = item.get("displayName", "") or ""
+            if not display_name:
+                # Fall back to email if display name missing
+                display_name = item.get("email", "Unknown")
+            participants.append(User(id=user_id, display_name=display_name))
+
+        return participants
+
+    def get_meetings_with_details(
+        self, date: datetime, local_tz: tzinfo
+    ) -> list[Meeting]:
+        """Fetch meetings and enrich each with transcript snippets and AI summary.
+
+        Orchestrator method that calls the individual meeting, transcript, and
+        summary methods, then merges results into fully-enriched Meeting objects.
+
+        Args:
+            date: Target date
+            local_tz: User's local timezone
+
+        Returns:
+            List of Meeting dataclasses enriched with summaries and transcripts
+        """
+        meetings = self.get_meetings_for_date(date, local_tz)
+        if not meetings:
+            return meetings
+
+        # Get transcript mapping for the date
+        transcript_map = self.get_meeting_transcripts_for_date(date, local_tz)
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold blue]Enriching meetings with details..."),
+            TextColumn("[green]{task.completed}/{task.total}"),
+            BarColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Enriching meetings...", total=len(meetings))
+
+            for meeting in meetings:
+                # Attach transcript if available
+                t_id = transcript_map.get(meeting.id)
+                if t_id:
+                    meeting.transcript_id = t_id
+                    try:
+                        meeting.transcript_snippets = self.get_transcript_snippets(t_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to get transcript snippets for %s: %s",
+                            meeting.id,
+                            exc,
+                        )
+                    try:
+                        meeting.transcript_vtt = self.download_transcript_vtt(t_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to download VTT transcript for %s: %s",
+                            meeting.id,
+                            exc,
+                        )
+
+                # Attach AI summary
+                try:
+                    meeting.summary = self.get_meeting_summary(meeting.id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to get meeting summary for %s: %s",
+                        meeting.id,
+                        exc,
+                    )
+
+                # Attach participants
+                try:
+                    meeting.participants = self.get_meeting_participants(meeting.id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to get participants for %s: %s",
+                        meeting.id,
+                        exc,
+                    )
+
+                progress.update(task, advance=1)
+
+        enriched_count = sum(1 for m in meetings if m.summary or m.transcript_snippets)
+        logger.info(
+            "Enriched %d/%d meetings with summaries/transcripts",
+            enriched_count,
+            len(meetings),
+        )
+        return meetings
 
     def add_users_to_room(
         self, room_id: str, user_emails: list[str]
@@ -549,6 +1076,69 @@ def parse_message_time(sdk_message: SDKMessage, local_tz: tzinfo) -> datetime:
     return message_time
 
 
+_HTML_TAG = re.compile(r"<[^>]+>")
+_CARD_TYPE = "application/vnd.microsoft.card.adaptive"
+
+# Original poster of each thread, looked up once per parent message.
+_thread_poster_cache: dict[str, User] = {}
+
+
+def _card_text(attachment: object) -> str | None:
+    """Return the text blocks of an adaptive card attachment, if it is one."""
+    if not isinstance(attachment, dict) or attachment.get("contentType") != _CARD_TYPE:
+        return None
+    body = attachment.get("content")
+    blocks = body.get("body") if isinstance(body, dict) else None
+    texts = [
+        b["text"]
+        for b in (blocks if isinstance(blocks, list) else [])
+        if isinstance(b, dict) and b.get("type") == "TextBlock" and b.get("text")
+    ]
+    return f"[card: {' | '.join(texts)}]" if texts else None
+
+
+def message_content(sdk_message: SDKMessage) -> str:
+    """Return everything readable in a message, never raising.
+
+    ``text`` when present, else ``markdown``, else the text of ``html``; then
+    one ``[file attached]`` per file and one ``[card: ...]`` per adaptive card,
+    so a message that is only a file or a card is not stored as empty.
+    """
+    parts: list[str] = []
+    text = getattr(sdk_message, "text", None)
+    markdown = getattr(sdk_message, "markdown", None)
+    html = getattr(sdk_message, "html", None)
+    if text:
+        parts.append(text)
+    elif markdown:
+        parts.append(markdown)
+    elif html:
+        parts.append(_HTML_TAG.sub("", html).strip())
+    parts.extend("[file attached]" for _ in getattr(sdk_message, "files", None) or [])
+    for attachment in getattr(sdk_message, "attachments", None) or []:
+        card = _card_text(attachment)
+        if card:
+            parts.append(card)
+    return "\n".join(p for p in parts if p)
+
+
+def _thread_for(sdk_message: SDKMessage, client: WebexAPI) -> Thread | None:
+    """Build the thread of a reply from its ``parentId``; None for top-level."""
+    parent_id = getattr(sdk_message, "parentId", None)
+    if not parent_id:
+        return None
+    poster = _thread_poster_cache.get(parent_id)
+    if poster is None:
+        try:
+            parent = client.messages.get(parent_id)
+            poster = safe_get_person(client, parent.personId)
+            _thread_poster_cache[parent_id] = poster
+        except Exception as exc:
+            logger.warning("Could not look up thread parent %s: %s", parent_id, exc)
+            poster = User(id="unknown", display_name="Unknown")
+    return Thread(id=parent_id, original_post_id=parent_id, original_poster=poster)
+
+
 def create_message(
     sdk_message: SDKMessage, client: WebexAPI, room: Room, local_tz: tzinfo
 ) -> Message:
@@ -564,7 +1154,8 @@ def create_message(
         sender=sender,
         recipients=recipients,
         timestamp=message_time,
-        content=sdk_message.text or "",
+        content=message_content(sdk_message),
+        thread=_thread_for(sdk_message, client),
     )
 
 
@@ -600,17 +1191,25 @@ def get_messages(
     room: Room,
     local_tz: tzinfo,
     all_messages_flag: bool = False,
+    before: str | None = None,
 ) -> MessageAnalysisResult:
     """Get all messages for a specific date in a room.
 
     Only returns messages if the user sent at least one message in that room on that
     date, unless all_messages_flag is True which returns all messages regardless.
+
+    Args:
+        before: ISO8601 UTC timestamp (e.g. "2025-09-02T04:00:00Z"). When provided,
+                pagination starts at this point rather than at the current time,
+                eliminating months of backward pagination for historical dates.
     """
     all_messages: list[Message] = []
     user_sent = False
     had_activity_on_or_after_date = False
 
-    messages: Generator[SDKMessage, None, None] = client.messages.list(roomId=room.id)
+    messages: Generator[SDKMessage, None, None] = client.messages.list(
+        roomId=room.id, before=before
+    )
     last_activity: datetime | None = None
 
     for sdk_message in messages:

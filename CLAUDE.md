@@ -64,6 +64,16 @@ uv run summarizer --no-github --target-date=2024-06-01
 uv run summarizer --no-webex --target-date=2024-06-01
 ```
 
+#### Keeping the database complete
+
+```bash
+uv run summarizer webex update --dry-run   # plan only; write nothing
+uv run summarizer webex update             # fill gaps, re-fetch unfinished days
+uv run summarizer webex verify --since YYYY-MM-DD
+```
+
+Days are cut in one named zone (`SUMMARIZER_DAY_TIMEZONE`, then `meta.day_timezone`, then the system zone). A fetch is final only 6 hours after the day ended in that zone (`summarizer/common/dayzone.py`). Chat fetches are merged into the stored day and never shrink it; stored meetings are never replaced.
+
 #### OAuth Management Commands
 ```bash
 # Authenticate with Webex OAuth
@@ -165,3 +175,20 @@ Each platform follows the same pattern:
 - Async test support configured via pytest-asyncio
 - Mock HTTP responses using `responses` library
 - Platform-specific test modules mirror source structure
+
+## Persistence Layer
+
+- Default DB: `~/.config/summarizer/activity.db` (SQLite, WAL mode)
+- `ActivityStore.clear_date(date)` wipes everything for a date; `clear_date_messages_only(date)` preserves `meetings`/`transcript_snippets`/`meeting_participants` (often unrecoverable from Webex API after retention expiry — days to weeks).
+- `INSERT OR IGNORE` on both `messages` and `meetings` makes re-fetches idempotent.
+- `fetch_log (date, platform)` drives `has_webex_data()` cache; `force_refresh=True` bypasses it without deleting the row.
+
+## Key Behavior Defaults
+
+- `all_messages` defaults to `True` (since commit 649e8c1). The legacy `False` default silently discarded a room's messages on dates the authenticated user didn't personally post — producing empty group-room data for most days. Only flip to `False` for the narrow "things I said" digest use case.
+- `include_meetings=False` should be set per-date when meetings already exist in the DB for that date, to avoid overwriting preserved transcripts/summaries.
+
+## Gotchas
+
+- Meetings ≠ spaces. `meetings` table has `host_id`; chat spaces are tracked on `messages.space_id`. Don't conflate them when diagnosing "no activity for X".
+- Webex API returns transient 502s from its router gateway on ~1-in-50 fetches; `webexpythonsdk` does not retry these (only 429s). Callers should wrap per-date.

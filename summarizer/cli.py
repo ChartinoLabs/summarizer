@@ -1,16 +1,20 @@
 """CLI definition for the application."""
 
 import logging
+import os
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 import typer
 from dotenv import load_dotenv
 
 from summarizer.common.logging import setup_logging
-from summarizer.common.models import ChangeType
+from summarizer.common.models import ChangeType, Message
+from summarizer.common.persistence import DB_PATH, ActivityStore
 from summarizer.github.config import GithubConfig
 from summarizer.github.runner import GithubRunner
 from summarizer.webex.config import WebexConfig
@@ -191,6 +195,7 @@ def _run_webex_for_date(
     room_search_mode: str | None = None,
     room_search_value: str | None = None,
     apply_date_filter: bool = True,
+    force_refresh: bool = False,
 ) -> None:
     """Run Webex summarizer for a specific date or room search."""
     logger.info("Attempting to log into Webex API as user %s", config.user_email)
@@ -208,6 +213,7 @@ def _run_webex_for_date(
     logger.info("Time display format: %s", config.time_display_format)
     logger.info("Room fetch chunk size: %d", config.room_chunk_size)
     logger.info("All messages mode: %s", config.all_messages)
+    logger.info("Include meetings: %s", config.include_meetings)
 
     runner = WebexRunner(config)
     runner.run(
@@ -215,15 +221,19 @@ def _run_webex_for_date(
         room_search_mode=room_search_mode,
         room_search_value=room_search_value,
         apply_date_filter=apply_date_filter,
+        include_meetings=config.include_meetings,
+        force_refresh=force_refresh,
     )
 
 
-def _run_github_for_date(config: GithubConfig, date_header: bool) -> None:
+def _run_github_for_date(
+    config: GithubConfig, date_header: bool, force_refresh: bool = False
+) -> None:
     """Run GitHub summarizer for a specific date."""
     logger.info("Attempting to access GitHub as user %s", config.user)
     logger.info("Targeted date for summarization: %s", config.target_date)
     runner = GithubRunner(config)
-    runner.run(date_header=date_header)
+    runner.run(date_header=date_header, force_refresh=force_refresh)
 
 
 _INCLUDE_SYNONYMS: dict[str, ChangeType] = {
@@ -288,6 +298,7 @@ def _build_webex_args(
     room_chunk_size: int,
     max_messages: int,
     all_messages: bool,
+    include_meetings: bool,
 ) -> dict:
     """Build Webex arguments dictionary for _execute_for_date."""
     return dict(
@@ -301,6 +312,7 @@ def _build_webex_args(
         room_chunk_size=room_chunk_size,
         max_messages=max_messages,
         all_messages=all_messages,
+        include_meetings=include_meetings,
     )
 
 
@@ -348,6 +360,7 @@ def _build_webex_config(
     room_chunk_size: int,
     max_messages: int,
     all_messages: bool,
+    include_meetings: bool,
 ) -> WebexConfig:
     """Build WebexConfig for a specific date."""
     return WebexConfig(
@@ -362,6 +375,7 @@ def _build_webex_config(
         room_chunk_size=room_chunk_size,
         max_messages=max_messages,
         all_messages=all_messages,
+        include_meetings=include_meetings,
     )
 
 
@@ -468,24 +482,40 @@ def _execute_range_mode(
     github_args: dict,
     room_search_mode: str | None = None,
     room_search_value: str | None = None,
+    force_refresh: bool = False,
 ) -> None:
     """Execute processing for a date range."""
     if parsed_start_date is None or parsed_end_date is None:
         raise ValueError("Both start_date and end_date must be provided for range mode")
 
     current = parsed_start_date
+    failed_dates: list[str] = []
     while current <= parsed_end_date:
-        _execute_for_date(
-            date=current,
-            webex_active=webex_active,
-            github_active=github_active,
-            webex_args=webex_args,
-            github_args=github_args,
-            room_search_mode=room_search_mode,
-            room_search_value=room_search_value,
-            apply_date_filter=True,
-        )
+        try:
+            _execute_for_date(
+                date=current,
+                webex_active=webex_active,
+                github_active=github_active,
+                webex_args=webex_args,
+                github_args=github_args,
+                room_search_mode=room_search_mode,
+                room_search_value=room_search_value,
+                apply_date_filter=True,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:  # noqa: BLE001
+            date_str = current.strftime("%Y-%m-%d")
+            failed_dates.append(date_str)
+            logger.warning(
+                "Failed to process %s, continuing to next date: %s",
+                date_str,
+                exc,
+            )
         current += timedelta(days=1)
+
+    if failed_dates:
+        typer.echo(f"\n⚠ {len(failed_dates)} date(s) failed: {', '.join(failed_dates)}")
+        typer.echo("Re-run with those dates to retry.")
 
 
 def _execute_single_date_mode(
@@ -497,6 +527,7 @@ def _execute_single_date_mode(
     room_search_mode: str | None = None,
     room_search_value: str | None = None,
     apply_date_filter: bool = True,
+    force_refresh: bool = False,
 ) -> None:
     """Execute processing for a single date."""
     if parsed_target_date is None and not room_search_mode:
@@ -511,6 +542,7 @@ def _execute_single_date_mode(
         room_search_mode=room_search_mode,
         room_search_value=room_search_value,
         apply_date_filter=apply_date_filter,
+        force_refresh=force_refresh,
     )
 
 
@@ -524,6 +556,7 @@ def _execute_for_date(
     room_search_mode: str | None = None,
     room_search_value: str | None = None,
     apply_date_filter: bool = True,
+    force_refresh: bool = False,
 ) -> None:
     """Execute processing for a specific date with optional room search."""
     from summarizer.common.console_ui import print_date_header
@@ -539,10 +572,11 @@ def _execute_for_date(
             room_search_mode=room_search_mode,
             room_search_value=room_search_value,
             apply_date_filter=apply_date_filter,
+            force_refresh=force_refresh,
         )
     if github_active:
         gcfg = _build_github_config(date=date, **github_args)
-        _run_github_for_date(gcfg, date_header=False)
+        _run_github_for_date(gcfg, date_header=False, force_refresh=force_refresh)
 
 
 @webex_app.command("login")
@@ -678,6 +712,406 @@ def webex_oauth_status(
     except Exception as e:
         typer.echo(f"❌ Status check failed: {e}", err=True)
         raise typer.Exit(1) from e
+
+
+def _day_runner(
+    date: str,
+    user_email: str,
+    webex_token: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+    include_meetings: bool,
+    db_path: Path | None = None,
+) -> WebexRunner:
+    """Build a runner for one date, with the same settings the other commands use."""
+    config = WebexConfig(
+        user_email=user_email,
+        target_date=datetime.strptime(date, "%Y-%m-%d"),
+        webex_token=webex_token,
+        oauth_client_id=client_id,
+        oauth_client_secret=client_secret,
+        all_messages=True,
+        include_meetings=include_meetings,
+    )
+    return WebexRunner(config, db_path=db_path)
+
+
+def _api_messages(
+    date: str,
+    zone: ZoneInfo,
+    user_email: str | None,
+    webex_token: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> list[Message]:
+    """Fetch every message the API returns for one day, writing nothing."""
+    runner = _day_runner(
+        date, user_email or "", webex_token, client_id, client_secret, False
+    )
+    runner.connect()
+    return runner.get_activity(runner.config.target_date, zone, True)
+
+
+@webex_app.command("update")
+def webex_update(
+    since: Annotated[
+        str | None,
+        typer.Option(help="First date, YYYY-MM-DD (default: first synced date)"),
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option(help="Last date, YYYY-MM-DD (default: today)")
+    ] = None,
+    day_timezone: Annotated[
+        str | None,
+        typer.Option(
+            help="IANA zone days are cut in, e.g. America/New_York. Pinned in the "
+            "database; later runs use it."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Show what would change; write nothing")
+    ] = False,
+    rebucket: Annotated[
+        bool,
+        typer.Option(help="Re-date stored messages that were cut in another zone"),
+    ] = True,
+    include_final: Annotated[
+        bool,
+        typer.Option(
+            help="Also fetch days that are already final, to repair them. Safe: "
+            "fetches are merged."
+        ),
+    ] = False,
+    window_days: Annotated[
+        int,
+        typer.Option(
+            min=1,
+            help="Days swept together; each window reads every space once. "
+            "Smaller windows save progress more often.",
+        ),
+    ] = 60,
+    meetings: Annotated[
+        bool, typer.Option(help="Also add meetings not stored yet")
+    ] = True,
+    stop_on_error: Annotated[
+        bool, typer.Option(help="Stop at the first failed date")
+    ] = False,
+    user_email: Annotated[
+        str | None, typer.Option(envvar="USER_EMAIL", help="Webex user email")
+    ] = None,
+    webex_token: Annotated[
+        str | None, typer.Option(envvar="WEBEX_TOKEN", help="Webex token")
+    ] = None,
+    client_id: Annotated[
+        str | None, typer.Option(envvar="WEBEX_OAUTH_CLIENT_ID", help="OAuth client ID")
+    ] = None,
+    client_secret: Annotated[
+        str | None,
+        typer.Option(
+            envvar="WEBEX_OAUTH_CLIENT_SECRET",
+            help="OAuth client secret",
+            hide_input=True,
+        ),
+    ] = None,
+    db_path: Annotated[Path, typer.Option(help="Activity database")] = DB_PATH,
+) -> None:
+    """Bring the database up to date: fill gaps and re-fetch unfinished days.
+
+    Covers every date from the first synced one (or --since) to today whose
+    fetch is missing or happened before the day was over. Chats are merged, so
+    nothing already stored is lost; stored meetings are never replaced.
+    """
+    from summarizer.common.dayzone import (
+        DAY_ZONE_ENV,
+        DAY_ZONE_META_KEY,
+        detect_system_zone,
+        resolve_day_zone,
+    )
+    from summarizer.webex.sweep import split_windows
+    from summarizer.webex.updater import dates_to_update
+
+    store = ActivityStore(db_path=db_path)
+    try:
+        explicit = bool(day_timezone or os.environ.get(DAY_ZONE_ENV))
+        had_pin = store.get_meta(DAY_ZONE_META_KEY) is not None
+        zone = resolve_day_zone(
+            store,
+            override=day_timezone,
+            pin_override=bool(day_timezone) and not dry_run,
+            pin_detected=False,
+        )
+        typer.echo(f"Day zone: {zone.key}")
+        moves = store.plan_rebucket(zone, since, until) if rebucket else []
+        touched = {d for _, old, new in moves for d in (old, new)}
+        if moves and not (explicit or had_pin):
+            typer.echo(
+                f"{len(moves)} messages would move to another date in {zone.key}, "
+                "a zone guessed from this computer. Pass --day-timezone Region/City "
+                "to say which zone your days are cut in.",
+                err=True,
+            )
+            raise typer.Exit(2)
+        if not (dry_run or had_pin or explicit) and detect_system_zone() is not None:
+            store.set_meta(DAY_ZONE_META_KEY, zone.key)
+        if rebucket:
+            verb = "would move" if dry_run else "moving"
+            typer.echo(
+                f"Re-dating: {verb} {len(moves)} messages "
+                f"({len(touched)} dates touched)"
+            )
+        today = datetime.now(zone).date().isoformat()
+        dates = dates_to_update(
+            store,
+            zone,
+            since,
+            until,
+            today,
+            refetch=touched,
+            include_final=include_final,
+        )
+        typer.echo(f"{len(dates)} dates to fetch")
+        windows = split_windows(dates, window_days)
+        if dry_run:
+            unlinked = store.dates_with_unlinked_messages()
+            if unlinked:
+                typer.echo(
+                    f"{len(unlinked)} dates hold messages with no conversation; "
+                    "they would be regrouped from the stored messages"
+                )
+            for window in windows:
+                typer.echo(
+                    f"  window {window.start} .. {window.end}: "
+                    f"{len(window.planned)} dates"
+                )
+            return
+        if not (dates or moves or store.dates_with_unlinked_messages()):
+            typer.echo("Nothing to do")
+            return
+        _run_update(
+            store=store,
+            zone=zone,
+            windows=windows,
+            moves=bool(moves),
+            since=since,
+            until=until,
+            meetings=meetings,
+            stop_on_error=stop_on_error,
+            runner=_day_runner(
+                dates[0] if dates else today,
+                user_email or "",
+                webex_token,
+                client_id,
+                client_secret,
+                meetings,
+                db_path,
+            ),
+        )
+    finally:
+        store.close()
+
+
+def _run_update(
+    *,
+    store: ActivityStore,
+    zone: ZoneInfo,
+    windows: list,
+    moves: bool,
+    since: str | None,
+    until: str | None,
+    meetings: bool,
+    stop_on_error: bool,
+    runner: WebexRunner,
+) -> None:
+    """Connect, repair and re-date offline, then sweep each window and add meetings."""
+    from summarizer.webex.retry import with_retries
+    from summarizer.webex.updater import quiet_console
+
+    runner.connect()
+    user_id = runner.get_user_id()
+    window = timedelta(minutes=runner.config.context_window_minutes)
+
+    def group_fn(messages: list[Message]) -> list:
+        return runner._group_conversations(messages, window, user_id)
+
+    typer.echo(
+        "Checking stored days for unlinked messages (minutes on a big database)..."
+    )
+    repaired = store.regroup_unlinked(group_fn)
+    if repaired:
+        typer.echo(f"Regrouped {len(repaired)} dates that held unlinked messages")
+    if moves:
+        result = store.rebucket_messages(
+            zone, since=since, until=until, group_fn=group_fn
+        )
+        typer.echo(
+            f"Moved {result['moved']} messages ({result['dates_touched']} dates)"
+        )
+
+    failed_meetings = 0
+    try:
+        with quiet_console():
+            marked, failed_windows = _sweep_all(
+                store, zone, windows, runner, group_fn, stop_on_error
+            )
+            if meetings and marked:
+                failed_meetings = _add_meetings(
+                    store, runner, zone, marked, with_retries
+                )
+    except KeyboardInterrupt:
+        typer.echo("\nInterrupted. Finished windows are saved; run update again.")
+        raise typer.Exit(130) from None
+    if failed_windows:
+        typer.echo(f"{failed_windows} windows had failed rooms", err=True)
+    if failed_windows or failed_meetings:
+        raise typer.Exit(1)
+
+
+def _sweep_all(
+    store: ActivityStore,
+    zone: ZoneInfo,
+    windows: list,
+    runner: WebexRunner,
+    group_fn: Callable[[list[Message]], list],
+    stop_on_error: bool,
+) -> tuple[list[str], int]:
+    """Sweep each window; return the dates marked fetched and the failed windows."""
+    from summarizer.webex.sweep import sweep_window
+
+    marked: list[str] = []
+    failed_windows = 0
+    for number, win in enumerate(windows, 1):
+        typer.echo(
+            f"[{number}/{len(windows)}] {win.start} .. {win.end} "
+            f"({len(win.planned)} dates)...",
+            nl=False,
+        )
+        try:
+            report = sweep_window(store, runner.client, zone, win, group_fn)
+        except Exception as exc:
+            failed_windows += 1
+            typer.echo(f" FAILED: {exc}; dates left unfinished", err=True)
+            if stop_on_error:
+                break
+            continue
+        marked.extend(report.marked)
+        if not report.failed_rooms:
+            typer.echo(f" {report.messages} messages in {report.rooms_read} rooms")
+            continue
+        failed_windows += 1
+        typer.echo(
+            f" {report.messages} messages, {len(report.failed_rooms)} rooms FAILED; "
+            "dates left unfinished"
+        )
+        for room_id, error in list(report.failed_rooms.items())[:3]:
+            typer.echo(f"    {room_id}: {error}", err=True)
+        if stop_on_error:
+            break
+    return marked, failed_windows
+
+
+def _add_meetings(
+    store: ActivityStore,
+    runner: WebexRunner,
+    zone: ZoneInfo,
+    dates: list[str],
+    with_retries: object,
+) -> int:
+    """Add meetings not stored yet for each fetched date.
+
+    A failure is reported and counted, and the chats already saved stay saved.
+    """
+    failed: list[str] = []
+    for date in sorted(dates):
+        try:
+            found = with_retries(  # type: ignore[operator]
+                lambda d=date: runner.client.get_meetings_with_details(
+                    datetime.strptime(d, "%Y-%m-%d"), zone
+                )
+            )
+            store.add_missing_webex_meetings(date, found)
+        except Exception as exc:
+            failed.append(f"{date}: {exc}")
+    if failed:
+        typer.echo(f"Meetings could not be fetched for {len(failed)} dates", err=True)
+        for line in failed[:3]:
+            typer.echo(f"    {line}", err=True)
+    return len(failed)
+
+
+@webex_app.command("verify")
+def webex_verify(
+    since: Annotated[
+        str | None, typer.Option(help="First date, YYYY-MM-DD (default: 14 days ago)")
+    ] = None,
+    until: Annotated[
+        str | None, typer.Option(help="Last date, YYYY-MM-DD (default: today)")
+    ] = None,
+    user_email: Annotated[
+        str | None, typer.Option(envvar="USER_EMAIL", help="Webex user email")
+    ] = None,
+    webex_token: Annotated[
+        str | None, typer.Option(envvar="WEBEX_TOKEN", help="Webex token")
+    ] = None,
+    client_id: Annotated[
+        str | None, typer.Option(envvar="WEBEX_OAUTH_CLIENT_ID", help="OAuth client ID")
+    ] = None,
+    client_secret: Annotated[
+        str | None,
+        typer.Option(
+            envvar="WEBEX_OAUTH_CLIENT_SECRET",
+            help="OAuth client secret",
+            hide_input=True,
+        ),
+    ] = None,
+    db_path: Annotated[Path, typer.Option(help="Activity database")] = DB_PATH,
+) -> None:
+    """Compare what the Webex API returns with the database; write nothing.
+
+    Exits with code 1 when any day has a message the database lacks or holds
+    under another date.
+    """
+    from datetime import date as date_cls
+
+    from summarizer.common.dayzone import resolve_day_zone
+    from summarizer.webex.updater import quiet_console, verify_day, with_retries
+
+    store = ActivityStore(db_path=db_path)
+    try:
+        zone = resolve_day_zone(store, pin_detected=False)
+        today = datetime.now(zone).date()
+        first = date_cls.fromisoformat(since) if since else today - timedelta(days=14)
+        last = date_cls.fromisoformat(until) if until else today
+        differing = 0
+        day = first
+        with quiet_console():
+            while day <= last:
+                iso = day.isoformat()
+                try:
+                    api_messages = with_retries(
+                        lambda d=iso: _api_messages(
+                            d, zone, user_email, webex_token, client_id, client_secret
+                        )
+                    )
+                    diff = verify_day(store, zone, iso, api_messages)
+                except Exception as exc:
+                    typer.echo(f"{iso}  ERROR: {exc}")
+                    differing += 1
+                    day += timedelta(days=1)
+                    continue
+                status = "ok" if diff.clean else "DIFFERS"
+                typer.echo(
+                    f"{iso}  api={diff.api_count} db={diff.db_count} "
+                    f"missing={len(diff.missing_ids)} "
+                    f"misdated={len(diff.misdated_ids)} "
+                    f"unlinked={len(diff.unlinked_ids)}  {status}"
+                )
+                differing += 0 if diff.clean else 1
+                day += timedelta(days=1)
+        if differing:
+            typer.echo(f"{differing} days differ or failed", err=True)
+            raise typer.Exit(1)
+    finally:
+        store.close()
 
 
 @app.command()
@@ -924,9 +1358,9 @@ def main(
     all_messages: Annotated[
         bool,
         typer.Option(
-            help="Retrieve ALL messages from room regardless of user participation"
+            help="Retrieve ALL messages in active rooms (default). Use --no-all-messages to restore legacy behavior (room's messages kept only on dates you personally posted)."
         ),
-    ] = False,
+    ] = True,
     # GitHub (all optional; presence of token activates)
     github_token: Annotated[
         str | None,
@@ -991,6 +1425,19 @@ def main(
     no_github: Annotated[
         bool, typer.Option("--no-github", help="Disable GitHub processing")
     ] = False,
+    no_meetings: Annotated[
+        bool,
+        typer.Option(
+            "--no-meetings", help="Disable Webex meeting transcripts and summaries"
+        ),
+    ] = False,
+    force_refresh: Annotated[
+        bool,
+        typer.Option(
+            "--force-refresh",
+            help="Bypass cache and re-fetch from APIs",
+        ),
+    ] = False,
 ) -> None:
     """Summarizer CLI (unified Webex + GitHub)."""
     # If a subcommand was invoked, don't run the main logic
@@ -1033,6 +1480,7 @@ def main(
         room_chunk_size=room_chunk_size,
         max_messages=max_messages,
         all_messages=all_messages,
+        include_meetings=not no_meetings,
     )
     github_args = _build_github_args(
         github_token=github_token,
@@ -1059,6 +1507,7 @@ def main(
             github_args,
             room_search_mode=room_search_mode,
             room_search_value=room_search_value,
+            force_refresh=force_refresh,
         )
     else:
         _execute_single_date_mode(
@@ -1070,6 +1519,7 @@ def main(
             room_search_mode=room_search_mode,
             room_search_value=room_search_value,
             apply_date_filter=should_apply_date_filter,
+            force_refresh=force_refresh,
         )
 
 

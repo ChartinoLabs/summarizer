@@ -48,13 +48,13 @@ class TestWebexClient(unittest.TestCase):
         mock_room1 = MagicMock(
             id="room1",
             title="Room 1",
-            lastActivity=datetime(2023, 1, 1, 12, 0),
+            lastActivity=datetime(2023, 1, 1, 12, 0, tzinfo=UTC),
             type="direct",
         )
         mock_room2 = MagicMock(
             id="room2",
             title="Room 2",
-            lastActivity=datetime(2023, 1, 1, 13, 0),
+            lastActivity=datetime(2023, 1, 1, 13, 0, tzinfo=UTC),
             type="group",
         )
         self.mock_webex.rooms.list.return_value = [mock_room1, mock_room2]
@@ -74,6 +74,7 @@ class TestWebexClient(unittest.TestCase):
             room: Room,
             local_tz: tzinfo,
             all_messages_flag: bool = False,
+            before: str | None = None,
         ) -> MessageAnalysisResult:
             sender = User(id="user123", display_name="Test User")
             msg = Message(
